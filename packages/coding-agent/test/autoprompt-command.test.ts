@@ -13,7 +13,8 @@ function harness(options: { status?: unknown; stopReturns?: boolean; startThrows
 	const starts: unknown[] = [];
 	let stops = 0;
 	const command = BUILTIN_CONTROL_SLASH_COMMANDS.find(spec => spec.name === "autoprompt");
-	if (!command?.handleTui) throw new Error("expected /autoprompt to have a TUI handler");
+	const handleTui = command?.handleTui;
+	if (!handleTui) throw new Error("expected /autoprompt to have a TUI handler");
 	const run = async (args: string) => {
 		const runtime = {
 			// the command clears only text it still owns; a detached draft keeps the stub composer out of it
@@ -36,8 +37,8 @@ function harness(options: { status?: unknown; stopReturns?: boolean; startThrows
 				},
 			},
 		} as unknown as TuiSlashCommandRuntime;
-		await command.handleTui(
-			{ name: "autoprompt", args, text: `/autoprompt ${args}`.trim() } as Parameters<NonNullable<typeof command.handleTui>>[0],
+		await handleTui(
+			{ name: "autoprompt", args, text: `/autoprompt ${args}`.trim() } as Parameters<typeof handleTui>[0],
 			runtime,
 		);
 		return { statuses, errors, starts, stops };
@@ -105,7 +106,9 @@ describe("ComposerPredictionController / /autoprompt", () => {
 				limits: { turns: 20, minutes: 480, tokens: 100_000, dollars: 5 },
 			},
 		})("status");
-		expect(active.statuses.join("\n")).toContain("Auto-prompt active: 3/20 turns, 1/480 min, 1500/100000 tokens, $0.25/$5.00.");
+		expect(active.statuses.join("\n")).toContain(
+			"Auto-prompt active: 3/20 turns, 1/480 min, 1500/100000 tokens, $0.25/$5.00.",
+		);
 	});
 
 	it("stops a run, and says when there was none to stop", async () => {

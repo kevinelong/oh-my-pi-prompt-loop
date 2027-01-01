@@ -122,7 +122,7 @@ export const BUILTIN_CONTROL_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				ctx.showStatus(
 					status
 						? `Auto-prompt active: ${status.turns}/${status.limits.turns} turns, ${Math.floor(status.elapsedMs / 60_000)}/${status.limits.minutes} min, ` +
-							`${status.tokens}/${status.limits.tokens} tokens, $${status.dollars.toFixed(2)}/$${status.limits.dollars.toFixed(2)}.`
+								`${status.tokens}/${status.limits.tokens} tokens, $${status.dollars.toFixed(2)}/$${status.limits.dollars.toFixed(2)}.`
 						: "Auto-prompt is not running.",
 				);
 				clearSubmittedText(runtime);

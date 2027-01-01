@@ -92,6 +92,9 @@ interface AutomaticPromptRun {
 	turns: number;
 }
 
+/** Everything but letters and digits, so prompts differing only in case or punctuation fold together. */
+const NON_WORD = /[^\p{L}\p{N}]+/gu;
+
 function promptKey(text: string): string {
 	return text.toLowerCase().replace(NON_WORD, " ").trim();
 }
@@ -313,7 +316,11 @@ export class ComposerPredictionController {
 			leafId: session.sessionManager.getLeafId(),
 			model: `${model.provider}/${model.id}`,
 		};
-		void this.#run(source, abort, this.#automaticRun ? true : cfgComposerPredictionAlternatives.get(this.#ctx.settings));
+		void this.#run(
+			source,
+			abort,
+			this.#automaticRun ? true : cfgComposerPredictionAlternatives.get(this.#ctx.settings),
+		);
 	}
 
 	/** The composer painted the current prediction; its first painted frame counts it as shown. */
@@ -422,7 +429,9 @@ export class ComposerPredictionController {
 			outcome = abort.signal.aborted ? "cancelled" : deadline.aborted ? "timeout" : "error";
 			if (outcome === "error") logger.debug("Composer prediction failed", { error: String(error) });
 			if (this.#automaticRun && (outcome === "error" || outcome === "timeout")) {
-				this.#stopAutomatic(outcome === "timeout" ? "the prediction request timed out" : "the prediction request failed");
+				this.#stopAutomatic(
+					outcome === "timeout" ? "the prediction request timed out" : "the prediction request failed",
+				);
 			}
 		} finally {
 			if (this.#abort === abort) this.#abort = undefined;
