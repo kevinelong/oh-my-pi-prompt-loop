@@ -86,16 +86,18 @@ wait "$p" && [ "$p" -ge 1073741824 ] && printf 'in-process\n'"#,
 /// an executable only overrides the extra when the command is backgrounded.
 #[tokio::test(flavor = "multi_thread")]
 async fn background_path_preference_falls_back_to_the_extra() {
+	// A child `sh` writes each file the script runs, for the reason
+	// `omp_shell::testkit::program` gives.
 	assert_shell_outputs(&[(
 		r#"dir=$(/usr/bin/mktemp -d) || exit
 trap 'rm -rf "$dir"' EXIT
 PATH="$dir" yes --version >/dev/null & absent=$!
 wait "$absent"; a=$?
-: > "$dir/yes"
+/bin/sh -c ': > "$1"' sh "$dir/yes"
 PATH="$dir" yes --version >/dev/null & nonexec=$!
 wait "$nonexec"; n=$?
-printf '#!/bin/sh\nexit 19\n' > "$dir/yes"
-printf '#!/bin/sh\nexit 21\n' > "$dir/timeout"
+/bin/sh -c 'printf "%s\n" "$2" "$3" > "$1"' sh "$dir/yes" '#!/bin/sh' 'exit 19'
+/bin/sh -c 'printf "%s\n" "$2" "$3" > "$1"' sh "$dir/timeout" '#!/bin/sh' 'exit 21'
 /bin/chmod +x "$dir/yes" "$dir/timeout"
 PATH="$dir" yes --version >/dev/null; fg=$?
 PATH="$dir" yes --version >/dev/null & external=$!
@@ -143,6 +145,27 @@ async fn a_subshell_does_not_wait_for_its_parents_child() {
 		),
 	])
 	.await;
+}
+
+/// bash runs `( … ) &` in the process `$!` names. A signal to it ended only a
+/// virtual process that waited for the subshell, whose program ran on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_to_bang_ends_a_background_subshells_program() {
+	let program = r#"/bin/sh -c 'echo $$ >"$1"; exec /bin/sleep 30' sh "$T""#;
+	let scripts = [
+		format!("( cd / && {program} )"),
+		format!("( {program} ) >/dev/null 2>&1"),
+		format!("( exec {program} )"),
+		format!("( timeout 30 {program} )"),
+		format!("true | ( {program} )"),
+		format!("true | ( timeout 30 {program} )"),
+	]
+	.map(|job| {
+		format!(
+			r#"T=$(mktemp); {job} & p=$!; until [ -s "$T" ]; do sleep 0.01; done; kill "$p"; wait "$p"; echo "st=$?"; kill -0 "$(cat "$T")" 2>/dev/null || echo ended; rm -f "$T""#
+		)
+	});
+	assert_shell_outputs(&scripts.each_ref().map(|s| (s.as_str(), "st=143\nended\n"))).await;
 }
 
 /// `$!` of a background pipeline is its last process's pid, as the process

@@ -8,7 +8,7 @@ import {
 	isNonBlankContext,
 } from "@oh-my-pi/pi-agent-core";
 import type { Static, TSchema } from "@oh-my-pi/pi-ai";
-import { normalizeToolEventInput, resolveToolEventInput } from "../tool-event-input";
+import { applyToolCallResult, normalizeToolEventInput, resolveToolEventInput } from "../tool-event-input";
 import { applyToolProxy } from "../tool-proxy";
 import type { HookRunner } from "./runner";
 import type { ToolCallEventResult, ToolResultEventResult } from "./types";
@@ -58,23 +58,21 @@ export class HookToolWrapper<TParameters extends TSchema = TSchema, TDetails = u
 					toolName: this.tool.name,
 					toolCallId,
 					input: normalizeToolEventInput(
-						this.tool.name,
+						this.tool,
 						resolveToolEventInput(this.tool, params as Record<string, unknown>),
 					),
 				})) as ToolCallEventResult | undefined;
 
-				if (callResult?.block) {
-					const reason = callResult.reason || "Tool execution was blocked by a hook";
-					throw new Error(reason);
-				}
-				if (isNonBlankContext(callResult?.additionalContext)) {
-					pendingAdditionalContext = callResult.additionalContext;
-				}
+				const applied = applyToolCallResult(
+					callResult,
+					"Tool execution was blocked by a hook",
+					context?.toolCall?.providerMetadata?.type === "computer",
+				);
+				pendingAdditionalContext = applied.additionalContext;
 				// A non-blocking handler may replace the execution input. The returned object is the raw
-				// input the tool runs with (handler-owned); it is not re-normalized. Skipped for `computer`
-				// tool calls, whose real parameters are not represented by the event input.
-				if (callResult?.input !== undefined && context?.toolCall?.providerMetadata?.type !== "computer") {
-					effectiveParams = callResult.input as Static<TParameters>;
+				// input the tool runs with (handler-owned); it is not re-normalized.
+				if (applied.input !== undefined) {
+					effectiveParams = applied.input as Static<TParameters>;
 				}
 			} catch (err) {
 				// Hook error or block - throw to mark as error
@@ -97,7 +95,7 @@ export class HookToolWrapper<TParameters extends TSchema = TSchema, TDetails = u
 					toolName: this.tool.name,
 					toolCallId,
 					input: normalizeToolEventInput(
-						this.tool.name,
+						this.tool,
 						resolveToolEventInput(this.tool, effectiveParams as Record<string, unknown>),
 					),
 					content: result.content,
@@ -120,6 +118,8 @@ export class HookToolWrapper<TParameters extends TSchema = TSchema, TDetails = u
 					details: (resultResult.details ?? result.details) as TDetails,
 					// A patch rewrites what the model sees; it never turns a failed call into a success.
 					...(result.isError === true ? { isError: true } : {}),
+					...(result.useless ? { useless: true } : {}),
+					...(result.noop ? { noop: true } : {}),
 				};
 			}
 
@@ -133,7 +133,7 @@ export class HookToolWrapper<TParameters extends TSchema = TSchema, TDetails = u
 					toolName: this.tool.name,
 					toolCallId,
 					input: normalizeToolEventInput(
-						this.tool.name,
+						this.tool,
 						resolveToolEventInput(this.tool, effectiveParams as Record<string, unknown>),
 					),
 					content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }],

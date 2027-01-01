@@ -12,8 +12,9 @@ import { debugRenderer } from "./tools/debug";
 import { editRenderer } from "./tools/edit";
 import { evalRenderer } from "./tools/eval";
 import { fetchRenderer } from "./tools/fetch";
-import { generateImageRenderer } from "./tools/generate-image";
+import { generateMediaRenderer } from "./tools/generate-media";
 import { githubRenderer } from "./tools/github";
+import { gitlabRenderer } from "./tools/gitlab";
 import { globRenderer } from "./tools/glob";
 import { goalRenderer } from "./tools/goal";
 import { grepRenderer } from "./tools/grep";
@@ -49,8 +50,11 @@ const RENDERERS: Record<string, ToolRenderer> = {
 	fetch: fetchRenderer,
 	glob: globRenderer,
 	find: globRenderer,
-	generate_image: generateImageRenderer,
+	// Saved sessions hold calls of the former `generate_image` tool.
+	generate_image: generateMediaRenderer,
+	generate_media: generateMediaRenderer,
 	github: githubRenderer,
+	gitlab: gitlabRenderer,
 	goal: goalRenderer,
 	wait: waitRenderer,
 	lsp: lspRenderer,

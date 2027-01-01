@@ -21,7 +21,10 @@ export const NON_INTERACTIVE_ENV: Readonly<Record<string, string>> = {
 	// Disable terminal features that can block the process.
 	TERM: "dumb",
 	NO_COLOR: "1",
-	PYTHONUNBUFFERED: "1",
+	// Python output reaches the preview as it is written. `2`, not `1`, marks the value as the
+	// agent's: the shell hands it only to Python launchers, whose hooks keep it from the processes
+	// they start (`crates/shell/src/host/python.rs`).
+	PYTHONUNBUFFERED: "2",
 	// Disable editor and terminal credential prompts.
 	GIT_EDITOR: "true",
 	VISUAL: "true",
@@ -68,13 +71,14 @@ const AGENT_LOCALE_ENV: Readonly<Record<string, string>> = {
 /**
  * {@link AGENT_LOCALE_ENV} for macOS, which ships no `C.UTF-8` (`initdb` and
  * `perl` reject it): every category is `C` but `LC_CTYPE`, whose `en_US.UTF-8`
- * is macOS's plain `UTF-8` character table. `LC_ALL` is empty, which POSIX
- * reads as unset, so an inherited `LC_ALL` cannot mask the categories, and each
- * category is named so an inherited `LC_*` cannot leak through.
+ * is macOS's plain `UTF-8` character table. Each category is named so an
+ * inherited `LC_*` cannot leak through. `LC_ALL` stays out: ICU (Node's `Intl`)
+ * takes an empty `LC_ALL` as the locale name and resolves `und`, so dates format
+ * as `M01 4`; unset, `C` resolves to `en-US`. See {@link buildNonInteractiveEnv}
+ * for an inherited `LC_ALL`.
  */
 const DARWIN_AGENT_LOCALE_ENV: Readonly<Record<string, string>> = {
 	LANG: "C",
-	LC_ALL: "",
 	LC_COLLATE: "C",
 	LC_CTYPE: "en_US.UTF-8",
 	LC_MESSAGES: "C",
@@ -159,6 +163,9 @@ export function buildNonInteractiveEnv(
 	const pinLocale = !inheritLocale || (platform === "win32" && !hasLocaleEnvValue(baseEnv, platform));
 	if (pinLocale && !hasLocaleEnvValue(overrides, platform)) {
 		Object.assign(env, platform === "darwin" ? DARWIN_AGENT_LOCALE_ENV : AGENT_LOCALE_ENV);
+		// The env only overlays the inherited one, so an inherited `LC_ALL` can be
+		// masked only by blanking it, which ICU then resolves as `und`.
+		if (platform === "darwin" && baseEnv.LC_ALL) env.LC_ALL = "";
 	}
 
 	if (

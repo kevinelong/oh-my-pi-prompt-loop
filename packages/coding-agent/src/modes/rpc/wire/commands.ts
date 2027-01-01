@@ -82,14 +82,19 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	},
 	{
 		name: "new_session",
-		doc: "Start a new session.",
-		params: { "parentSession?": "string" },
+		doc: "Start a new session. `sessionId` names it in place of a minted id: a lowercase UUID no other session carries, else the request fails and the current session stays.",
+		params: { "parentSession?": "string", "sessionId?": "string" },
 		result: "CancellationResult",
 	},
 	{
+		name: "clear_context",
+		doc: "Clear the conversation in place, as the TUI's `/clear` does: the session id, title, model, settings and transcript file survive. Fails with `session_busy` while a response streams or a foreground bash/eval runs.",
+		result: { droppedCount: "number" },
+	},
+	{
 		name: "open_session",
-		doc: "Continue the newest non-empty session in a directory, or start a fresh one there. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request.",
-		params: { sessionDir: "string", "provider?": "string", "modelId?": "string" },
+		doc: "Open a session, or start it when none exists: with `sessionDir` alone, the newest non-empty session in that directory; with `sessionId` (a lowercase UUID), the session carrying it, looked up as `switch_session` does (only in `sessionDir` when given), else a fresh session under that id. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request.",
+		params: { "sessionDir?": "string", "sessionId?": "string", "provider?": "string", "modelId?": "string" },
 		result: "OpenSessionResult",
 	},
 
@@ -195,16 +200,16 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	},
 	{
 		name: "live_start",
-		doc: "Start a live voice session bound to this session; returns the voice in use.",
+		doc: "Start a live voice session bound to this session; returns the voice requested, absent when the account's selected voice is used.",
 		params: { "voice?": "string", "instructions?": "string" },
-		result: { voice: "string" },
+		result: { "voice?": "string" },
 		unwrap: "voice",
 	},
 	{
 		name: "live_connect",
 		doc: "Start a live voice session whose audio runs on a caller-owned WebRTC peer: send its SDP offer, apply the returned answer.",
 		params: { sdpOffer: "string", "voice?": "string", "instructions?": "string" },
-		result: { voice: "string", sdpAnswer: "string" },
+		result: { "voice?": "string", sdpAnswer: "string" },
 	},
 	{ name: "live_stop", doc: "Stop the live voice session, if any." },
 	{
@@ -307,6 +312,11 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 
 	{ name: "get_session_stats", doc: "Session statistics.", result: "SessionStats" },
 	{
+		name: "get_context_breakdown",
+		doc: "What fills the context window, by the categories of the `/context` panel. Counts every message, so request it when it is shown instead of polling. Fails when no model is selected or its context window is unknown.",
+		result: "ContextCategoryBreakdown",
+	},
+	{
 		name: "get_session_lease",
 		doc: "Which of these sessions a running process (this one included) owns, probed without taking ownership. Ids in neither list are free; `unknown` could not be probed.",
 		params: { sessionIds: "string[]" },
@@ -321,8 +331,8 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	},
 	{
 		name: "switch_session",
-		doc: "Switch to another session file. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request and keeps the current session.",
-		params: { sessionPath: "string", "provider?": "string", "modelId?": "string" },
+		doc: "Switch to another session, named by exactly one of `sessionPath` (its file) or `sessionId` (resolved as `--resume <id>` resolves it: this session's directory first, then every project's, following a conversation that went on in another file). Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request and keeps the current session.",
+		params: { "sessionPath?": "string", "sessionId?": "string", "provider?": "string", "modelId?": "string" },
 		result: "CancellationResult",
 	},
 	{
@@ -369,8 +379,8 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	{ name: "set_session_name", doc: "Rename the session.", params: { name: "string" } },
 	{
 		name: "handoff",
-		doc: "Hand the conversation off to a fresh session; null when no handoff was produced.",
-		params: { "customInstructions?": "string" },
+		doc: "Hand the conversation off to a fresh session, or with `local` save a model-free brief and keep the session; null when no handoff was produced.",
+		params: { "customInstructions?": "string", "local?": "boolean" },
 		result: "HandoffResult",
 		nullable: true,
 	},
@@ -411,9 +421,9 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	},
 	{
 		name: "logout",
-		doc: "Remove one stored credential; fails when it is no longer stored. `remainingSource` names auth that still applies.",
+		doc: "Remove one stored credential, revoking it at the provider when one supports it; fails when it is no longer stored. `remainingSource` names auth that still applies; `signOutError` says why the provider's sign-out failed (the credential is removed regardless).",
 		params: { providerId: "string", credentialId: "number.integer" },
-		result: { "remainingSource?": "string" },
+		result: { "remainingSource?": "string", "signOutError?": "string" },
 	},
 
 	{
@@ -434,7 +444,14 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	{
 		name: "btw",
 		doc: "Ask a side question, or a follow-up in topic `recordId`; returns the record once it is running.",
-		params: { question: "string", "recordId?": "string" },
+		params: {
+			question: "string",
+			"recordId?": "string",
+			"inject?": doc(
+				"boolean",
+				"Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn. Defaults to the `btw.inject` setting.",
+			),
+		},
 		result: { record: "BtwHistoryRecord" },
 		unwrap: "record",
 	},

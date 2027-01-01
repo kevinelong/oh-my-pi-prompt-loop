@@ -9,7 +9,7 @@ use crate::bash::{
 	event::EventData,
 	fs::StatKind,
 	ids::Vpid,
-	store::{Key, KeyBuf, MiscKey, OptId, Record},
+	store::{JobOrigin, Key, KeyBuf, MiscKey, OptId, Record},
 	vm::{
 		exec::push_script,
 		locale,
@@ -52,6 +52,14 @@ pub fn eval(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 /// mode). In posix mode a failure ends the shell (a special builtin, not
 /// through `command`).
 pub fn source(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
+	// Internal entry point for a utility that already authorized these bytes.
+	// Without the host input this is an invalid option, never a path read.
+	if let [opt, file] = args
+		&& opt.as_slice() == b"--omp-source-snapshot"
+		&& let Some(snapshot) = ctx.vp.source_snapshot.clone()
+	{
+		return source_text(ctx, file, file, snapshot.path.as_bytes(), &[], &snapshot.bytes);
+	}
 	let (search_arg, args) = match args {
 		[p, path, rest @ ..] if p.as_slice() == b"-p" => (Some(path), rest),
 		[dd, rest @ ..] if dd.as_slice() == b"--" => (None, rest),
@@ -116,6 +124,17 @@ pub fn source(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			return done(1);
 		},
 	};
+	source_text(ctx, file, &shown, &path, rest, &text)
+}
+
+fn source_text(
+	ctx: &mut Ctx<'_, '_>,
+	file: &BString,
+	shown: &BString,
+	path: &[u8],
+	rest: &[BString],
+	text: &[u8],
+) -> R {
 	// bash drops NUL bytes from a sourced file; more than 256 make it a
 	// binary file (`EX_BINARY_FILE`).
 	let nuls = text.find_iter(b"\0").count();
@@ -125,14 +144,14 @@ pub fn source(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		});
 		return done(126);
 	}
-	let text = if nuls == 0 {
-		text
-	} else {
-		text.iter().copied().filter(|&c| c != 0).collect()
-	};
 	let restore = source_args(ctx, rest, true)?;
 	// As for `eval`: the file sees the caller's `$?`.
-	push_script(ctx.vp, &text, 1, ScriptKind::Source);
+	if nuls == 0 {
+		push_script(ctx.vp, text, 1, ScriptKind::Source);
+	} else {
+		let clean: Vec<_> = text.iter().copied().filter(|&c| c != 0).collect();
+		push_script(ctx.vp, &clean, 1, ScriptKind::Source);
+	}
 	// `BASH_SOURCE` shows the name as given.
 	crate::bash::vm::callstack::push_source(
 		ctx.k,
@@ -156,6 +175,11 @@ pub fn source(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 /// `posixbuiltins`) and status 127; a syntax error in the file makes it
 /// 126; else the file's last status.
 pub fn zsh_source(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
+	// Even if the evaluation switched modes, the private option must
+	// never become a filename lookup.
+	if matches!(args, [opt, _] if opt.as_slice() == b"--omp-source-snapshot") {
+		return source(ctx, args);
+	}
 	let Some((file, rest)) = args.split_first() else {
 		return done(0);
 	};
@@ -561,13 +585,21 @@ pub fn wait(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			} else {
 				// zsh `bin_fg`: silent under `posixbuiltins`.
 				if !zsh || !ctx.zsh_option(crate::bash::zshopt::ZshOpt::Posixbuiltins)? {
-					ctx.usage(format!("pid {pid} is not a child of this shell"));
+					not_a_child(ctx, pid);
 				}
 				status = 127;
 			}
 		} else if a.starts_with(b"%") {
 			match super::jobs::spec(ctx, a) {
 				Ok(n) => {
+					if let Some(job) = ctx.vp.jobs.get(n)
+						&& job.in_sibling()
+					{
+						let pid = job.pid();
+						not_a_child(ctx, pid);
+						status = 127;
+						continue;
+					}
 					let job = ctx.vp.jobs.get(n).map(|j| (j.vpid, j.state));
 					if let Some((_, crate::bash::vm::proc::JobState::Stopped(_))) = job {
 						ctx.diag(Diag::Warning {
@@ -608,6 +640,7 @@ fn zsh_wait_job(ctx: &mut Ctx<'_, '_>, word: &[u8]) -> Result<Option<Vpid>, supe
 			.jobs
 			.get(n)
 			.filter(|j| !matches!(j.state, crate::bash::vm::proc::JobState::Done(_)))
+			.filter(|j| !j.in_sibling())
 			.map(|j| j.vpid),
 		_ => None,
 	};
@@ -631,11 +664,22 @@ fn zsh_wait_job(ctx: &mut Ctx<'_, '_>, word: &[u8]) -> Result<Option<Vpid>, supe
 	Ok(found)
 }
 
+/// `wait` refuses `pid`: another shell's child, which that shell collects.
+fn not_a_child(ctx: &mut Ctx<'_, '_>, pid: u32) {
+	let sibling = ctx.vp.jobs.by_pid(pid).is_some_and(|j| j.in_sibling());
+	let owner = if sibling {
+		"; it runs in another session"
+	} else {
+		""
+	};
+	ctx.usage(format!("pid {pid} is not a child of this shell{owner}"));
+}
+
 /// Whether `pid` is a child this shell can wait for: a job of its own, a
 /// finished child whose status is kept (bash's `bgpids`), or the running
 /// process substitution or coprocess `$!` names.
 fn is_child(ctx: &mut Ctx<'_, '_>, pid: Vpid) -> bool {
-	if ctx.vp.jobs.by_vpid(pid).is_some_and(|j| !j.inherited) {
+	if ctx.vp.jobs.by_vpid(pid).is_some_and(|j| j.own()) {
 		return true;
 	}
 	// A subshell copies `$!`, not its parent's children.
@@ -652,23 +696,25 @@ fn is_child(ctx: &mut Ctx<'_, '_>, pid: Vpid) -> bool {
 /// `wait` without operands: every running job (bash
 /// `wait_for_background_pids`); with job control a stopped job is skipped
 /// with a warning. A command substitution's copies of its parent's jobs
-/// are not its children.
+/// are not its children; those a fork's source shell runs are left alone.
 fn wait_all(ctx: &mut Ctx<'_, '_>, force: bool) -> R {
 	let control = super::jobs::active(ctx)?;
 	let foreign: Vec<u32> = ctx
 		.vp
 		.jobs
 		.iter()
-		.filter(|j| j.inherited && j.state == crate::bash::vm::proc::JobState::Running)
+		.filter(|j| {
+			j.origin == JobOrigin::Parent && j.state == crate::bash::vm::proc::JobState::Running
+		})
 		.map(crate::bash::vm::proc::Job::pid)
 		.collect();
 	for pid in foreign {
 		ctx.usage(format!("pid {pid} is not a child of this shell"));
 	}
-	ctx.vp.jobs.remove_where(|j| j.inherited);
+	ctx.vp.jobs.remove_where(|j| j.origin == JobOrigin::Parent);
 	let mut list = Vec::new();
 	let mut stopped = Vec::new();
-	for job in ctx.vp.jobs.iter() {
+	for job in ctx.vp.jobs.iter().filter(|j| j.own()) {
 		match job.state {
 			crate::bash::vm::proc::JobState::Stopped(_) if control => {
 				stopped.push((job.number, job.pid()));
@@ -698,7 +744,7 @@ fn wait_all(ctx: &mut Ctx<'_, '_>, force: bool) -> R {
 fn wait_any(ctx: &mut Ctx<'_, '_>, args: &[BString], into: Option<BString>) -> R {
 	let mut list = Vec::new();
 	if args.is_empty() {
-		list.extend(ctx.vp.jobs.iter().filter(|j| !j.inherited).map(|j| j.vpid));
+		list.extend(ctx.vp.jobs.iter().filter(|j| j.own()).map(|j| j.vpid));
 	} else {
 		// bash `check_nonjobs`: a pid no longer in the job table whose
 		// status is kept.
@@ -725,7 +771,7 @@ fn wait_any(ctx: &mut Ctx<'_, '_>, args: &[BString], into: Option<BString>) -> R
 					.vp
 					.jobs
 					.by_vpid(p)
-					.filter(|j| !j.inherited)
+					.filter(|j| j.own())
 					.map(|j| j.vpid)
 					.or_else(|| {
 						(ctx.vp.last_bg.is(p)
@@ -737,6 +783,7 @@ fn wait_any(ctx: &mut Ctx<'_, '_>, args: &[BString], into: Option<BString>) -> R
 				None => super::jobs::spec(ctx, a)
 					.ok()
 					.and_then(|n| ctx.vp.jobs.get(n))
+					.filter(|j| !j.in_sibling())
 					.map(|j| j.vpid),
 			};
 			match found {

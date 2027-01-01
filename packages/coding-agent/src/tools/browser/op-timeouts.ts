@@ -16,6 +16,7 @@
  */
 import { untilAborted } from "@oh-my-pi/pi-utils";
 import { CELL_BUDGET_SLACK_MS } from "../run-scope";
+import { ToolError } from "../tool-errors";
 
 const QUICK_OP_TIMEOUT_MS = 20_000;
 const ACTION_OP_TIMEOUT_MS = 8_000;
@@ -27,6 +28,8 @@ const ACTION_OP_TIMEOUT_MS = 8_000;
  * should cost ~2s, not the full action ceiling. Explicit `{ timeout }` waits opt out.
  */
 export const ZERO_MATCH_FAIL_FAST_MS = 2_000;
+/** Longest a page call waits for a main-frame navigation the page requested to replace the document. */
+export const REQUESTED_NAVIGATION_WAIT_MS = 5_000;
 /** Poll cadence for the zero-match watchdog. */
 export const ZERO_MATCH_POLL_MS = 250;
 
@@ -38,6 +41,20 @@ export interface OpTimeouts {
 	quickOpMs: number;
 	/** Ceiling for interactive actions. */
 	actionOpMs: number;
+}
+
+/**
+ * The deadline of a click that may wait `waitUnobscured` ms for a cover over its target to clear: the action deadline
+ * plus that wait, never past the cell's own bound.
+ */
+export function clickOpTimeout(
+	{ actionOpMs, budgetBound }: Pick<OpTimeouts, "actionOpMs" | "budgetBound">,
+	waitUnobscured: number | undefined,
+): number {
+	if (waitUnobscured === undefined) return actionOpMs;
+	if (!Number.isFinite(waitUnobscured) || waitUnobscured < 0)
+		throw new ToolError("waitUnobscured must be a non-negative number of milliseconds");
+	return Math.min(budgetBound, actionOpMs + waitUnobscured);
 }
 
 /** Resolve the per-op fail-fast ceilings for a given cell budget. */

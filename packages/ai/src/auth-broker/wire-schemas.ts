@@ -26,7 +26,7 @@ import {
 	type RemoteOAuthCredential,
 	type SnapshotCredential,
 } from "../auth-storage";
-import { usageStatusSchema, usageUnitSchema } from "../usage";
+import { usageCreditFundingSchema, usageModelSharesSchema, usageStatusSchema, usageUnitSchema } from "../usage";
 import type {
 	ClientUsageReportRequest,
 	ClientUsageReportResponse,
@@ -36,8 +36,11 @@ import type {
 	CredentialBlockResponse,
 	CredentialBlockSnapshot,
 	CredentialBlocksDeleteResponse,
+	CredentialDisableIfMatchesRequest,
 	CredentialDisableResponse,
 	CredentialRefreshResponse,
+	CredentialAdoptRequest,
+	CredentialAdoptResponse,
 	CredentialUploadRequest,
 	CredentialUploadResponse,
 	DisabledCredentialsResponse,
@@ -59,6 +62,7 @@ import type {
 /** Real OAuth credential (broker-side) — refresh token is the actual upstream value. */
 export const oauthCredentialSchema: FluentType<OAuthCredential> = type({
 	"apiEndpoint?": "string",
+	"tokenBasedBilling?": "boolean",
 	type: "'oauth'",
 	refresh: type("string").narrow(
 		(value, ctx) =>
@@ -74,18 +78,21 @@ export const oauthCredentialSchema: FluentType<OAuthCredential> = type({
 	"orgId?": "string",
 	"orgName?": "string",
 	"region?": "string",
-	"inferenceRegion?": "'global' | 'eu' | 'us'",
-	"activeOrganizationId?": "string",
 	"authorizedAt?": "number",
+	"refreshExpires?": "number",
+	"scope?": "string",
 	"kiroClientId?": "string",
 	"kiroClientSecret?": "string",
 	"kiroOidcRegion?": "string",
 	"kiroProfileArn?": "string",
+	"dpopKey?": { kty: "'EC'", crv: "'P-256'", x: "string", y: "string", d: "string" },
+	"dpopNonce?": "string",
 });
 
 /** OAuth credential as it appears in broker snapshots — refresh replaced with sentinel. */
 export const remoteOauthCredentialSchema: FluentType<RemoteOAuthCredential> = type({
 	"apiEndpoint?": "string",
+	"tokenBasedBilling?": "boolean",
 	type: "'oauth'",
 	refresh: type.enumerated(REMOTE_REFRESH_SENTINEL),
 	access: type("string").atLeastLength(1),
@@ -97,14 +104,17 @@ export const remoteOauthCredentialSchema: FluentType<RemoteOAuthCredential> = ty
 	"orgId?": "string",
 	"orgName?": "string",
 	"region?": "string",
-	"inferenceRegion?": "'global' | 'eu' | 'us'",
-	"activeOrganizationId?": "string",
 	"authorizedAt?": "number",
+	"refreshExpires?": "number",
+	"scope?": "string",
 	"kiroClientId?": "string",
 	// Redacted by `redactCredentialForWire`; a snapshot carrying it is rejected.
 	"kiroClientSecret?": "undefined",
 	"kiroOidcRegion?": "string",
 	"kiroProfileArn?": "string",
+	// Redacted like the Kiro secret: the DPoP key can mint refreshes.
+	"dpopKey?": "undefined",
+	"dpopNonce?": "string",
 });
 
 export const apiKeyCredentialSchema: FluentType<ApiKeyCredential> = type({
@@ -250,6 +260,7 @@ const usageLimitSchema = type({
 	"window?": usageWindowSchema,
 	amount: usageAmountSchema,
 	"status?": readEnumOrUnknown(usageStatusSchema),
+	"modelUsages?": usageModelSharesSchema,
 	"notes?": "string[]",
 });
 
@@ -276,11 +287,23 @@ const usageResetCreditsSchema = type({
 	}).array(),
 });
 
+const usageCreditsSchema = type({
+	balance: "string | null",
+	unit: "'credits'",
+	"hasCredits?": "boolean",
+	"unlimited?": "boolean",
+	"overageLimitReached?": "boolean",
+	"spendCapReached?": "boolean",
+	"includedUsageAllowed?": "boolean",
+	funding: readEnumOrUnknown(usageCreditFundingSchema),
+});
+
 const arkUsageReportSchema = type({
 	provider: "string",
 	fetchedAt: "number",
 	limits: usageLimitSchema.array(),
 	"resetCredits?": usageResetCreditsSchema,
+	"credits?": usageCreditsSchema,
 	"notes?": "string[]",
 	"metadata?": { "[string]": "unknown" },
 	"raw?": "unknown",
@@ -381,6 +404,12 @@ export const credentialDisableResponseSchema: FluentType<CredentialDisableRespon
 	ok: "boolean",
 });
 
+export const credentialDisableIfMatchesRequestSchema: FluentType<CredentialDisableIfMatchesRequest> = type({
+	"+": "reject",
+	"cause?": "string",
+	expectedData: "string",
+});
+
 /** One disabled-credential tombstone — identity + cause, never token material. */
 export const disabledCredentialSummarySchema: FluentType<DisabledCredentialSummary> = type({
 	id: "number.integer",
@@ -433,4 +462,22 @@ export const credentialUploadRequestSchema: FluentType<CredentialUploadRequest> 
 
 export const credentialUploadResponseSchema: FluentType<CredentialUploadResponse> = type({
 	entries: credentialSnapshotEntrySchema.array(),
+});
+
+// ─── Adopt ───────────────────────────────────────────────────────────────────
+
+export const credentialAdoptRequestSchema: FluentType<CredentialAdoptRequest> = type({
+	"+": "reject",
+	provider: type("string").atLeastLength(1),
+	credential: oauthCredentialSchema,
+	sourceLease: type({
+		"+": "reject",
+		credentialId: "number.integer",
+		owner: type("string").atLeastLength(1),
+	}),
+});
+
+export const credentialAdoptResponseSchema: FluentType<CredentialAdoptResponse> = type({
+	outcome: "'adopted' | 'held' | 'same-store' | 'rejected' | 'unserved' | 'failed'",
+	"reason?": "string",
 });

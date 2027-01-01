@@ -50,13 +50,10 @@ export const BENCHMARK_DEFINITIONS: BenchmarkDefinition[] = [
 		metrics: [
 			{ key: "pass_rate", label: "Pass", format: "percent", higherIsBetter: true },
 			{ key: "median_wall_s", label: "Median wall s", format: "number", higherIsBetter: false },
-			{ key: "unrequested_checks", label: "Unrequested checks/run", format: "number", higherIsBetter: false },
-			{
-				key: "unrequested_check_share",
-				label: "Time in unrequested checks",
-				format: "percent",
-				higherIsBetter: false,
-			},
+			{ key: "verified_rate", label: "Changes verified before yield", format: "percent", higherIsBetter: true },
+			{ key: "checks_during", label: "Checks during work/run", format: "number", higherIsBetter: false },
+			{ key: "checks_before", label: "Checks before first edit/run", format: "number", higherIsBetter: false },
+			{ key: "check_seconds", label: "Check seconds/run", format: "number", higherIsBetter: false },
 			{ key: "scope_creep_rate", label: "Scope creep", format: "percent", higherIsBetter: false },
 		],
 	},
@@ -74,10 +71,8 @@ export interface BenchmarkTrace {
 	tracePath: string | null;
 }
 
-/** Uniform aggregate and traces read from benchmark-native artifacts. */
-export interface BenchmarkSnapshot {
-	traces: BenchmarkTrace[];
-	total: number;
+/** Progress, outcome, cost and token totals of a benchmark job; snapshots carry them and stored runs persist them. */
+export interface BenchmarkAggregate {
 	done: number;
 	pass: number;
 	fail: number;
@@ -87,8 +82,16 @@ export interface BenchmarkSnapshot {
 	tokIn: number;
 	tokOut: number;
 	tokCache: number;
+	/** Benchmark-native aggregate score, when the benchmark exposes one. */
 	score: number | null;
+	/** Values keyed by the adapter's metric definitions. */
 	metrics: Record<string, number | null>;
+}
+
+/** Uniform aggregate and traces read from benchmark-native artifacts. */
+export interface BenchmarkSnapshot extends BenchmarkAggregate {
+	traces: BenchmarkTrace[];
+	total: number;
 }
 
 interface EditRun {
@@ -161,10 +164,16 @@ function emptySnapshot(): BenchmarkSnapshot {
 	};
 }
 
-function readEditSnapshot(jobDir: string): BenchmarkSnapshot {
+/** A job directory's parsed `result.json`, or undefined before the adapter writes it. */
+function readResultFile<T>(jobDir: string): T | undefined {
 	const file = path.join(jobDir, "result.json");
-	if (!fs.existsSync(file)) return emptySnapshot();
-	const result: EditResult = JSON.parse(fs.readFileSync(file, "utf8"));
+	if (!fs.existsSync(file)) return undefined;
+	return JSON.parse(fs.readFileSync(file, "utf8"));
+}
+
+function readEditSnapshot(jobDir: string): BenchmarkSnapshot {
+	const result = readResultFile<EditResult>(jobDir);
+	if (result === undefined) return emptySnapshot();
 	const traces: BenchmarkTrace[] = [];
 	let tokIn = 0;
 	let tokOut = 0;
@@ -256,9 +265,8 @@ function readSnapcompactSnapshot(jobDir: string): BenchmarkSnapshot {
 }
 
 function readScopeSnapshot(jobDir: string): BenchmarkSnapshot {
-	const file = path.join(jobDir, "result.json");
-	if (!fs.existsSync(file)) return emptySnapshot();
-	const result: ScopeResult = JSON.parse(fs.readFileSync(file, "utf8"));
+	const result = readResultFile<ScopeResult>(jobDir);
+	if (result === undefined) return emptySnapshot();
 	const traces = result.runs.map((run): BenchmarkTrace => ({
 		name: `${run.task}__${run.attempt}`,
 		task: run.task,
@@ -271,7 +279,8 @@ function readScopeSnapshot(jobDir: string): BenchmarkSnapshot {
 			failures: run.failures,
 			turns: run.turns,
 			toolCalls: run.toolCalls,
-			unrequestedChecks: run.checks.filter(check => check.unrequested).map(check => check.command),
+			verified: run.verified,
+			checksDuringWork: run.checks.filter(check => check.phase === "during").map(check => check.command),
 			postEditReads: run.postEditReads,
 			outOfScope: run.outOfScope,
 		}),
@@ -295,8 +304,10 @@ function readScopeSnapshot(jobDir: string): BenchmarkSnapshot {
 		metrics: {
 			pass_rate: summary.passRate,
 			median_wall_s: summary.medianWallS,
-			unrequested_checks: summary.unrequestedChecksPerRun,
-			unrequested_check_share: summary.unrequestedCheckShare,
+			verified_rate: summary.verifiedRate,
+			checks_during: summary.checksDuringPerRun,
+			checks_before: summary.checksBeforePerRun,
+			check_seconds: summary.checkSecondsPerRun,
 			scope_creep_rate: summary.scopeCreepRate,
 		},
 	};

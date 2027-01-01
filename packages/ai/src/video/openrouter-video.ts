@@ -2,6 +2,8 @@ import type { Api, FetchImpl, Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { type } from "@oh-my-pi/omptype";
 import { type ApiKey, withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { mediaRequestError, mediaRequestHeaders } from "../utils/media-request";
+import { readOpenAIErrorEnvelope } from "../utils/openai-http";
 import type {
 	VideoAudioReference,
 	VideoContent,
@@ -17,6 +19,8 @@ export interface VideoOptions {
 	apiKey: ApiKey;
 	fetch?: FetchImpl;
 	signal?: AbortSignal;
+	/** Conversation the request belongs to; sent to Stencil Cloud for attribution. */
+	sessionId?: string;
 }
 
 /** Non-2xx response from an OpenRouter video endpoint. */
@@ -39,22 +43,7 @@ function videoBaseUrl(model: Model<Api>): string {
 }
 
 async function responseError(response: Response, model: Model<Api>): Promise<VideoApiError> {
-	const text = await response.text();
-	let detail = text;
-	let code: string | undefined;
-	try {
-		const parsed: unknown = JSON.parse(text);
-		if (parsed && typeof parsed === "object" && "error" in parsed) {
-			const error = parsed.error;
-			if (typeof error === "string") detail = error;
-			else if (error && typeof error === "object") {
-				const envelope = error as { message?: unknown; code?: unknown; type?: unknown };
-				if (typeof envelope.message === "string") detail = envelope.message;
-				if (typeof envelope.code === "string") code = envelope.code;
-				else if (typeof envelope.type === "string") code = envelope.type;
-			}
-		}
-	} catch {}
+	const { detail, code } = await readOpenAIErrorEnvelope(response);
 	return new VideoApiError(
 		`${model.provider}/${model.id} video API error (${response.status}): ${detail || response.statusText}`,
 		response.status,
@@ -153,10 +142,18 @@ async function authenticatedFetch(
 		async key => {
 			const response = await fetchImpl(`${videoBaseUrl(model)}${path}`, {
 				...init,
-				headers: { Authorization: `Bearer ${key}`, Accept: "application/json", ...init?.headers },
+				headers: {
+					...(await mediaRequestHeaders(model, options.sessionId, options.signal)),
+					Authorization: `Bearer ${key}`,
+					Accept: "application/json",
+					...init?.headers,
+				},
 				signal: options.signal,
 			});
-			if (!response.ok) throw await responseError(response, model);
+			if (!response.ok) {
+				const body = response.clone();
+				throw mediaRequestError(model, await responseError(response, model), await body.text());
+			}
 			return response;
 		},
 		{ signal: options.signal },

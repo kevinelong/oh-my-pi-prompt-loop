@@ -12,12 +12,13 @@ import { type Accessor, type JSXNode, type ScrollRequest, signal, untrack } from
 import { wrap } from "@oh-my-pi/pi-tui/text/width";
 import { formatNumber, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
-import type {
-	ContextCategoryId,
-	ContextThinkingGroup,
-	ContextViewCategory,
-	ContextViewData,
-	ContextViewEntry,
+import {
+	allocateUsage,
+	type ContextCategoryId,
+	type ContextThinkingGroup,
+	type ContextViewCategory,
+	type ContextViewData,
+	type ContextViewEntry,
 } from "../../../session/context-view-model";
 import { PREVIEW_LIMITS, shortenEmbeddedPaths, shortenPath } from "../../../utils/render-utils";
 import { replaceTabs } from "../../../utils/text-width";
@@ -228,41 +229,6 @@ export interface OverviewRow {
 	readonly shareColumn: string;
 }
 
-/** Largest-remainder split of `total` by `weights`. */
-function allocateTokens(weights: readonly number[], total: number): number[] | undefined {
-	const sum = weights.reduce((value, weight) => value + weight, 0);
-	if (!(sum > 0) || !Number.isFinite(sum)) return undefined;
-	const shares = weights.map((weight, index) => {
-		const exact = (total * weight) / sum;
-		return { index, tokens: Math.floor(exact), remainder: exact - Math.floor(exact) };
-	});
-	const remaining = total - shares.reduce((value, share) => value + share.tokens, 0);
-	const ranked = shares.toSorted((a, b) => b.remainder - a.remainder || a.index - b.index);
-	for (let index = 0; index < remaining; index++) ranked[index]!.tokens++;
-	return shares.map(share => share.tokens);
-}
-
-/** Current usage attributed to categories by weight, then each share to its children. */
-export function allocateUsage(
-	categories: readonly ContextViewCategory[],
-	usage: number,
-): Map<ContextViewCategory, number> | undefined {
-	const allocation = new Map<ContextViewCategory, number>();
-	const allocate = (siblings: readonly ContextViewCategory[], total: number): boolean => {
-		const shares = allocateTokens(
-			siblings.map(category => category.tokens),
-			total,
-		);
-		if (!shares) return false;
-		siblings.forEach((category, index) => {
-			allocation.set(category, shares[index]!);
-			if (category.children) allocate(category.children, shares[index]!);
-		});
-		return true;
-	};
-	return allocate(categories, usage) ? allocation : undefined;
-}
-
 function formatShare(tokens: number, window: number): string {
 	if (window <= 0) return "—";
 	const percent = (tokens / window) * 100;
@@ -401,7 +367,7 @@ export class ContextViewerModel {
 	entryParent: "overview" | "category" = "overview";
 	/** Where the selected preview's head reveals natively. */
 	previewRevealAt: "nearest" | "start" = "nearest";
-	nativeScroll: ScrollRequest = { by: "start", n: 0 };
+	readonly #nativeScroll = signal<ScrollRequest>({ by: "start", n: 0 });
 	edgeReveal: { key: string; at: "start" | "end"; n: number } | undefined;
 	/** Terminal scroll of the full-content view, the legend and the previews (each moves as little as it can). */
 	entryOffset = 0;
@@ -432,6 +398,15 @@ export class ContextViewerModel {
 
 	touch(): void {
 		this.rev.set(untrack(this.rev) + 1);
+	}
+
+	/** The full-content view's scroll request; reading it subscribes, so a scroll repaints without rebuilding the tree. */
+	get nativeScroll(): ScrollRequest {
+		return this.#nativeScroll();
+	}
+
+	#scroll(by: ScrollRequest["by"]): void {
+		this.#nativeScroll.update(previous => ({ by, n: previous.n + 1 }));
 	}
 
 	/** Header summary rows shown (Overview only), cut to the terminal. */
@@ -505,16 +480,17 @@ export class ContextViewerModel {
 			return;
 		}
 		this.entryOffset = Math.max(0, this.entryOffset + delta);
-		this.nativeScroll = { by: delta > 0 ? "line-down" : "line-up", n: this.nativeScroll.n + 1 };
+		this.#scroll(delta > 0 ? "line-down" : "line-up");
 	}
 
 	page(direction: -1 | 1): void {
 		if (this.state !== "entry") return;
 		this.entryOffset = Math.max(0, this.entryOffset + direction * Math.max(1, this.bodyRows() - 1));
-		this.nativeScroll = { by: direction > 0 ? "page-down" : "page-up", n: this.nativeScroll.n + 1 };
+		this.#scroll(direction > 0 ? "page-down" : "page-up");
 	}
 
 	key(id: string): boolean {
+		const from = this.state;
 		switch (listKeyId(id)) {
 			case "escape":
 				this.back();
@@ -537,20 +513,10 @@ export class ContextViewerModel {
 			default:
 				return false;
 		}
-		this.touch();
+		// Scrolling an entry leaves the tree alone: a rebuild would replace the scrolled node and drop its request.
+		// An entry-local key that changes what the tree shows without leaving `entry` must touch() itself.
+		if (from !== "entry" || this.state !== "entry") this.touch();
 		return true;
-	}
-
-	/** Keys the viewer takes from the modal focus path. */
-	capturesInput(key: string): boolean {
-		const id = listKeyId(key);
-		return (
-			id === "escape" ||
-			id === "up" ||
-			id === "down" ||
-			id === "enter" ||
-			(this.state === "entry" && (id === "pageUp" || id === "pageDown"))
-		);
 	}
 }
 
@@ -776,7 +742,7 @@ function Entry(props: { readonly model: ContextViewerModel }): JSXNode {
 	const entry = model.entry!;
 	return [
 		<text spans={entryHeaderSpans(entry, model.category!.id)} />,
-		<col key={`entry-${entry.id}`} scroll={model.nativeScroll}>
+		<col key={`entry-${entry.id}`} scroll={() => model.nativeScroll}>
 			{entryMetadata(entry, true, model.terminal.hour12?.()).map(line => (
 				<text spans={[{ s: "dim", t: line }]} />
 			))}

@@ -14,6 +14,8 @@ export interface Passage {
 	text: string;
 	/** Lexical score used for window selection and tie-breaking. */
 	score: number;
+	/** A line exceeded the window budget and was clipped, so the passage is incomplete. */
+	truncated?: boolean;
 }
 
 /** A judged line range with its yes-probability and a one-line preview; the shape the renderer consumes. */
@@ -22,7 +24,8 @@ export type HeatRange = FindRange;
 /**
  * Contiguous whole-line windows bounded by bytes, including the final line. A
  * single oversized line is clipped at a code-point boundary and keeps its real
- * line id.
+ * line id; that passage reports {@link Passage.truncated} so a whole-file
+ * search can refuse to judge it instead of reporting a partial answer.
  */
 export function windows(
 	text: string,
@@ -37,12 +40,17 @@ export function windows(
 		let end = start;
 		let content = "";
 		let used = 0;
+		let truncated = false;
 		while (end < source.length) {
 			const line = source[end]!;
 			const prefix = `L${end + 1}| `;
 			const overhead = prefix.length + 1;
 			if (end > start && used + Buffer.byteLength(line) + overhead > bytes) break;
-			const piece = `${prefix}${clipBytes(line, Math.max(0, bytes - (used + overhead)))}\n`;
+			const lineBytes = Buffer.byteLength(line);
+			const available = Math.max(0, bytes - (used + overhead));
+			const clipped = lineBytes <= available ? line : clipBytes(line, available);
+			if (clipped.length !== line.length) truncated = true;
+			const piece = `${prefix}${clipped}\n`;
 			content += piece;
 			used += Buffer.byteLength(piece);
 			end++;
@@ -53,7 +61,7 @@ export function windows(
 		for (let k = 0; k < keywords.length; k++) {
 			score += weights[k]! * Math.log1p(countOccurrences(lower, keywords[k]!));
 		}
-		passages.push({ start: start + 1, end, text: content, score });
+		passages.push({ start: start + 1, end, text: content, score, truncated });
 		start = end;
 	}
 	return passages;
@@ -78,6 +86,42 @@ export function selectWindows(passages: Passage[], limit: number): Passage[] {
 		}
 	}
 	return [...selected].sort((a, b) => a.start - b.start);
+}
+
+/**
+ * Order indices `0..length-1` by recursive midpoint spread (`0`, middle, quarters, …)
+ * so any prefix covers the whole range evenly rather than clustering at the start.
+ */
+function spreadOrder(length: number): number[] {
+	if (length <= 0) return [];
+	const order: number[] = [0];
+	if (length === 1) return order;
+	const queue: [number, number][] = [[1, length - 1]];
+	for (let head = 0; head < queue.length; head++) {
+		const [lo, hi] = queue[head]!;
+		const mid = (lo + hi) >>> 1;
+		order.push(mid);
+		if (lo < mid) queue.push([lo, mid - 1]);
+		if (mid < hi) queue.push([mid + 1, hi]);
+	}
+	return order;
+}
+
+/**
+ * Order a file's windows for direct verification: lexically matched windows first
+ * (strongest first, then earliest), followed by unmatched windows spread evenly
+ * through the file so giant files without keyword matches are sampled whole-file.
+ */
+export function orderWindowsForVerify(passages: readonly Passage[]): Passage[] {
+	const scored: Passage[] = [];
+	const unscored: Passage[] = [];
+	for (const passage of passages) {
+		if (passage.score > 0) scored.push(passage);
+		else unscored.push(passage);
+	}
+	scored.sort((a, b) => b.score - a.score || a.start - b.start);
+	const spread = spreadOrder(unscored.length).map(index => unscored[index]!);
+	return [...scored, ...spread];
 }
 
 /** Passage text with the generated `L<n>| ` tags stripped; the caller owns the line coordinates. */

@@ -1,12 +1,16 @@
 //! Model-facing diff rendering and unified-diff hunk parsing.
 
-use std::{collections::BTreeSet, sync::LazyLock};
+use std::collections::BTreeSet;
 
 use omp_ast::block::{EnclosingBoundaryOptions, LineRange, enclosing_block_boundaries};
-use omp_diff::HunkLine;
-use regex::Regex;
+use stencil_diff::HunkLine;
 
-use crate::error::EditError;
+use crate::{
+	error::EditError,
+	modes::hashline::syntax::exceeds_parse_budget,
+	scan::{digits, keyword, space},
+	text::normalize_to_lf,
+};
 
 const DIFF_GAP_ROW: &str = "";
 const EOF_MARKER: &str = "*** End of File";
@@ -249,16 +253,23 @@ pub struct LineDiff<'a> {
 	new:        &'a str,
 	old_tokens: Vec<&'a str>,
 	new_tokens: Vec<&'a str>,
-	runs:       Vec<omp_diff::Run>,
+	runs:       Vec<stencil_diff::Run>,
 }
 
 impl<'a> LineDiff<'a> {
 	/// Tokenize both texts and run Myers over their lines.
 	pub fn new(old: &'a str, new: &'a str) -> Self {
-		let old_tokens = omp_diff::line_tokens_str(old);
-		let new_tokens = omp_diff::line_tokens_str(new);
-		let runs = omp_diff::diff_line_tokens(&old_tokens, &new_tokens);
-		Self { old, new, old_tokens, new_tokens, runs }
+		Self::within(old, new, usize::MAX)
+			.expect("a line diff always finishes within the total number of lines")
+	}
+
+	/// Skip a preview whose diff needs more than `max_edits` added or removed
+	/// lines.
+	pub fn within(old: &'a str, new: &'a str, max_edits: usize) -> Option<Self> {
+		let old_tokens = stencil_diff::line_tokens(old);
+		let new_tokens = stencil_diff::line_tokens(new);
+		let runs = stencil_diff::diff_line_tokens_bounded(&old_tokens, &new_tokens, max_edits)?;
+		Some(Self { old, new, old_tokens, new_tokens, runs })
 	}
 
 	/// Numbered diff with nearby and enclosing-block context.
@@ -381,7 +392,7 @@ impl<'a> LineDiff<'a> {
 		source: &BlockContextSource<'_>,
 	) -> DiffOutput {
 		let context_lines = context_lines.unwrap_or(3);
-		let hunks = omp_diff::structured_patch_hunk_rows(
+		let hunks = stencil_diff::structured_patch_hunk_rows(
 			Some(u32::try_from(context_lines).unwrap_or(u32::MAX)),
 			&self.old_tokens,
 			&self.new_tokens,
@@ -457,7 +468,7 @@ fn native_block_context(
 	visible: &BTreeSet<u32>,
 	source: &BlockContextSource<'_>,
 ) -> Option<Vec<(u32, String)>> {
-	if source.path.is_none() && source.lang.is_none() {
+	if (source.path.is_none() && source.lang.is_none()) || exceeds_parse_budget(full_lines) {
 		return None;
 	}
 	let ranges = visible_set_to_spans(visible);
@@ -798,8 +809,21 @@ pub struct DiffHunk {
 	pub old_lines:         Vec<String>,
 	/// Replacement new-file lines.
 	pub new_lines:         Vec<String>,
+	/// Each unchanged row's index in `old_lines` and in `new_lines`.
+	pub context_rows:      Vec<(usize, usize)>,
 	/// Whether the hunk carries an end-of-file marker.
 	pub is_end_of_file:    bool,
+}
+
+impl DiffHunk {
+	fn push_context(&mut self, line: &str) {
+		self.has_context_lines = true;
+		self
+			.context_rows
+			.push((self.old_lines.len(), self.new_lines.len()));
+		self.old_lines.push(line.to_owned());
+		self.new_lines.push(line.to_owned());
+	}
 }
 
 fn is_diff_content_line(line: &str) -> bool {
@@ -821,6 +845,69 @@ fn is_patch_wrapper_line(line: &str) -> bool {
 
 /// Strip wrapper/metadata lines and trailing blank rows from a diff body.
 pub fn normalize_diff(diff: &str) -> String {
+	normalize_diff_body(diff, HunkDialect::Json)
+}
+
+/// Hunk syntax a diff body is parsed as.
+#[derive(Clone, Copy)]
+enum HunkDialect<'a> {
+	/// JSON-patch `diff`: unified-diff metadata anywhere is skipped, and
+	/// numbered `read` output is recovered.
+	Json,
+	/// Codex `apply_patch` update body of `path`: a row starting with `-` or `+`
+	/// is hunk content even when it reads `--- x` or `+++ x`, except in a
+	/// [`leading_file_header`]. Numeric prefixes stay literal.
+	ApplyPatch { path: &'a str },
+}
+
+const fn is_signed_row(line: &str) -> bool {
+	matches!(line.as_bytes().first(), Some(b'+' | b'-'))
+}
+
+/// Range of a unified-diff file header (`--- a`, `+++ b`, either or both)
+/// opening an `apply_patch` body after any unsigned metadata or blank rows.
+/// Codex hunk headers never read `@@ -l,s +l,s @@`, so rows right before one
+/// are a header. Before a bare or context `@@` they are a header-less first
+/// hunk's content unless every one names `path` with git's `a/` or `b/`.
+fn leading_file_header(lines: &[&str], path: &str) -> Option<std::ops::Range<usize>> {
+	let start = lines.iter().position(|line| {
+		let trimmed = line.trim();
+		is_signed_row(line)
+			|| !(trimmed.is_empty() || matches_trimmed_prefix(trimmed, &DIFF_METADATA_PREFIXES))
+	})?;
+	let mut end = start;
+	let mut names_path = true;
+	for (marker, side) in [("--- ", "a/"), ("+++ ", "b/")] {
+		if let Some(name) = lines.get(end).and_then(|line| line.strip_prefix(marker)) {
+			names_path &= name
+				.strip_prefix(side)
+				.is_some_and(|name| is_same_file(name.trim_end(), path));
+			end += 1;
+		}
+	}
+	let next = lines.get(end)?;
+	(end > start
+		&& (parse_unified_hunk_header(next.trim_end()).is_some()
+			|| (names_path && next.starts_with("@@"))))
+	.then_some(start..end)
+}
+
+/// Whether a git header's repository-relative `name` and a patch `path`, which
+/// may start elsewhere, name one file: one ends with the other's components.
+fn is_same_file(name: &str, path: &str) -> bool {
+	let path = path.replace('\\', "/");
+	let (long, short) = if name.len() > path.len() {
+		(name, path.as_str())
+	} else {
+		(path.as_str(), name)
+	};
+	!short.is_empty()
+		&& long
+			.strip_suffix(short)
+			.is_some_and(|rest| rest.is_empty() || rest.ends_with('/'))
+}
+
+fn normalize_diff_body(diff: &str, dialect: HunkDialect<'_>) -> String {
 	let mut lines = diff.split('\n').collect::<Vec<_>>();
 	while lines
 		.pop_if(|line| line.is_empty() || (line.trim().is_empty() && !is_diff_content_line(line)))
@@ -833,14 +920,26 @@ pub fn normalize_diff(diff: &str) -> String {
 		lines.remove(0);
 	}
 	lines.pop_if(|line| is_patch_wrapper_line(line.trim()));
+	if let HunkDialect::ApplyPatch { path } = dialect
+		&& let Some(header) = leading_file_header(&lines, path)
+	{
+		lines.drain(header);
+	}
 	lines.retain(|line| {
-		is_diff_content_line(line) || !matches_trimmed_prefix(line.trim(), &DIFF_METADATA_PREFIXES)
+		is_diff_content_line(line)
+			|| (matches!(dialect, HunkDialect::ApplyPatch { .. }) && is_signed_row(line))
+			|| !matches_trimmed_prefix(line.trim(), &DIFF_METADATA_PREFIXES)
 	});
 	lines.join("\n")
 }
 
 /// Strip a uniform `+` prefix from create-file content.
 pub fn normalize_create_content(content: &str) -> String {
+	// Authored text reaching any engine is LF-normalized (see `replace`); a
+	// `\r\n`-framed create body must not write carriage returns into the new
+	// file.
+	let normalized = normalize_to_lf(content);
+	let content = normalized.as_ref();
 	let lines = content.split('\n').collect::<Vec<_>>();
 	let non_empty_lines = lines
 		.iter()
@@ -868,29 +967,72 @@ struct UnifiedHunkHeader {
 	change_context: Option<String>,
 }
 
-static UNIFIED_HUNK_HEADER_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-	Regex::new(r"^@@\s*-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s*@@(?:\s*(.*))?$")
-		.expect("valid unified hunk header regex")
-});
-static LINE_HINT_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-	Regex::new(r"(?i)^lines?\s+(\d+)(?:\s*-\s*(\d+))?(?:\s*@@)?$").expect("valid line hint regex")
-});
-static TOP_OF_FILE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-	Regex::new(r"(?i)^(top|start|beginning)\s+of\s+file$").expect("valid top-of-file regex")
-});
-static NUMBERED_LINE_REGEX: LazyLock<Regex> =
-	LazyLock::new(|| Regex::new(r"^\s*(\d{1,6})\s+(.+)$").expect("valid numbered-line regex"));
+/// Splits `12` or `12,3` off the front of `s`: the start line and the rest.
+fn range(s: &str) -> Option<(&str, &str)> {
+	let (start, rest) = digits(s)?;
+	match rest.strip_prefix(',') {
+		Some(count) => Some((start, digits(count)?.1)),
+		None => Some((start, rest)),
+	}
+}
 
+/// Parses `@@ -old[,count] +new[,count] @@ [context]`.
 fn parse_unified_hunk_header(line: &str) -> Option<UnifiedHunkHeader> {
-	let captures = UNIFIED_HUNK_HEADER_REGEX.captures(line)?;
-	let old_start_line = captures.get(1)?.as_str().parse().ok()?;
-	let new_start_line = captures.get(3)?.as_str().parse().ok()?;
-	let change_context = captures
-		.get(5)
-		.map(|value| value.as_str().trim())
-		.filter(|value| !value.is_empty())
-		.map(str::to_owned);
-	Some(UnifiedHunkHeader { old_start_line, new_start_line, change_context })
+	let (old_start, rest) = range(line.strip_prefix("@@")?.trim_start().strip_prefix('-')?)?;
+	let new = space(rest)?;
+	let (new_start, rest) = range(new.strip_prefix('+')?)?;
+	let context = rest.trim_start().strip_prefix("@@")?.trim();
+	Some(UnifiedHunkHeader {
+		old_start_line: old_start.parse().ok()?,
+		new_start_line: new_start.parse().ok()?,
+		change_context: (!context.is_empty()).then(|| context.to_owned()),
+	})
+}
+
+/// Parses a starting line from `line 12`, `lines 12-15`, or either with a
+/// closing `@@`.
+fn parse_line_hint(line: &str) -> Option<u32> {
+	let rest = keyword(line, "line")?;
+	let rest = keyword(rest, "s").unwrap_or(rest);
+	let (start, rest) = digits(space(rest)?)?;
+	let tail = rest.trim_start();
+	let rest = if let Some(end) = tail.strip_prefix('-') {
+		digits(end.trim_start())?.1
+	} else {
+		rest
+	};
+	(rest.is_empty() || rest.trim_start() == "@@").then(|| start.parse().unwrap_or(0))
+}
+
+/// Recognizes an explicit top-of-file context hint.
+fn is_top_of_file_hint(line: &str) -> bool {
+	["top", "start", "beginning"].iter().any(|word| {
+		keyword(line, word)
+			.and_then(space)
+			.and_then(|rest| keyword(rest, "of"))
+			.and_then(space)
+			.is_some_and(|rest| rest.eq_ignore_ascii_case("file"))
+	})
+}
+
+/// Splits a line number and separator from a numbered diff line.
+fn numbered_line(line: &str) -> Option<(u32, usize)> {
+	let (number, rest) = digits(line.trim_start())?;
+	if number.len() > 6 {
+		return None;
+	}
+	let body = space(rest)?;
+	let offset = if body.is_empty() {
+		// A suffix made entirely of whitespace still needs one body character.
+		let (last, _) = rest.char_indices().next_back()?;
+		if last == 0 {
+			return None;
+		}
+		line.len() - rest.len() + last
+	} else {
+		line.len() - body.len()
+	};
+	Some((number.parse().ok()?, offset))
 }
 
 fn parse_error(message: impl AsRef<str>, line_number: u32) -> EditError {
@@ -900,44 +1042,36 @@ fn parse_error(message: impl AsRef<str>, line_number: u32) -> EditError {
 	}
 }
 
+/// Removes line numbers when most nonempty lines have sequential prefixes.
 fn strip_line_number_prefixes(hunk: &mut DiffHunk) {
-	let all_lines = hunk
-		.old_lines
-		.iter()
-		.chain(&hunk.new_lines)
-		.filter(|line| !line.trim().is_empty())
-		.collect::<Vec<_>>();
-	if all_lines.len() < 2 {
+	let mut nonempty = 0_usize;
+	let mut sequential = 0;
+	let mut previous = None;
+	let mut prefixes = Vec::new();
+	for (index, line) in hunk.old_lines.iter().chain(&hunk.new_lines).enumerate() {
+		if line.trim().is_empty() {
+			continue;
+		}
+		nonempty += 1;
+		if let Some((number, offset)) = numbered_line(line) {
+			sequential += usize::from(previous.is_some_and(|value| number == value + 1));
+			previous = Some(number);
+			prefixes.push((index, offset));
+		}
+	}
+	let matched = prefixes.len();
+	if matched < 2_usize.max((nonempty * 6).div_ceil(10)) || sequential < matched - 2 {
 		return;
 	}
-	let number_matches = all_lines
-		.iter()
-		.filter_map(|line| NUMBERED_LINE_REGEX.captures(line))
-		.collect::<Vec<_>>();
-	// Math.ceil(length * 0.6), without floating point.
-	let minimum_matches = 2_usize.max((all_lines.len() * 6).div_ceil(10));
-	if number_matches.len() < minimum_matches {
-		return;
+	let old_len = hunk.old_lines.len();
+	for (index, offset) in prefixes {
+		let line = if index < old_len {
+			&mut hunk.old_lines[index]
+		} else {
+			&mut hunk.new_lines[index - old_len]
+		};
+		line.replace_range(..offset, "");
 	}
-	let numbers = number_matches
-		.iter()
-		.filter_map(|captures| captures.get(1)?.as_str().parse::<u32>().ok())
-		.collect::<Vec<_>>();
-	let sequential = numbers
-		.array_windows()
-		.filter(|&&[previous, next]| next == previous + 1)
-		.count();
-	if numbers.len() >= 3 && sequential < 1_usize.max(numbers.len() - 2) {
-		return;
-	}
-	let strip = |line: &String| {
-		NUMBERED_LINE_REGEX
-			.captures(line)
-			.and_then(|captures| captures.get(2).map(|value| value.as_str().to_owned()))
-			.unwrap_or_else(|| line.clone())
-	};
-	hunk.old_lines = hunk.old_lines.iter().map(strip).collect();
-	hunk.new_lines = hunk.new_lines.iter().map(strip).collect();
 }
 
 struct ParseHunkResult {
@@ -949,7 +1083,7 @@ fn parse_one_hunk(
 	lines: &[&str],
 	line_number: u32,
 	allow_missing_context: bool,
-	recover_line_numbers: bool,
+	dialect: HunkDialect<'_>,
 ) -> Result<ParseHunkResult, EditError> {
 	if lines.is_empty() {
 		return Err(parse_error("Diff does not contain any lines", line_number));
@@ -986,19 +1120,13 @@ fn parse_one_hunk(
 		let normalized_context_value = trimmed_context_value
 			.strip_prefix("@@")
 			.map_or(trimmed_context_value, str::trim_start);
-		if let Some(captures) = LINE_HINT_REGEX.captures(normalized_context_value) {
-			let value = captures
-				.get(1)
-				.expect("line hint capture")
-				.as_str()
-				.parse::<u32>()
-				.unwrap_or(0);
+		if let Some(value) = parse_line_hint(normalized_context_value) {
 			old_start_line = Some(value);
 			new_start_line = Some(value);
 			if value < 1 {
 				return Err(parse_error("Line hint must be >= 1", line_number));
 			}
-		} else if TOP_OF_FILE_REGEX.is_match(normalized_context_value) {
+		} else if is_top_of_file_hint(normalized_context_value) {
 			old_start_line = Some(1);
 			new_start_line = Some(1);
 		} else if !trimmed_context_value.is_empty() {
@@ -1089,23 +1217,11 @@ fn parse_one_hunk(
 			continue;
 		}
 		match line.as_bytes().first().copied() {
-			None => {
-				hunk.has_context_lines = true;
-				hunk.old_lines.push(String::new());
-				hunk.new_lines.push(String::new());
-			},
-			Some(b' ') => {
-				hunk.has_context_lines = true;
-				hunk.old_lines.push(line[1..].to_owned());
-				hunk.new_lines.push(line[1..].to_owned());
-			},
+			None => hunk.push_context(""),
+			Some(b' ') => hunk.push_context(&line[1..]),
 			Some(b'+') => hunk.new_lines.push(line[1..].to_owned()),
 			Some(b'-') => hunk.old_lines.push(line[1..].to_owned()),
-			_ if !line.starts_with("@@") => {
-				hunk.has_context_lines = true;
-				hunk.old_lines.push(line.to_owned());
-				hunk.new_lines.push(line.to_owned());
-			},
+			_ if !line.starts_with("@@") => hunk.push_context(line),
 			_ if parsed_lines == 0 => {
 				return Err(parse_error(
 					format!(
@@ -1125,7 +1241,7 @@ fn parse_one_hunk(
 			line_number + u32::try_from(start_index).unwrap_or(u32::MAX),
 		));
 	}
-	if recover_line_numbers {
+	if matches!(dialect, HunkDialect::Json) {
 		strip_line_number_prefixes(&mut hunk);
 	}
 	Ok(ParseHunkResult { hunk, lines_consumed: parsed_lines + start_index })
@@ -1187,15 +1303,20 @@ fn is_unified_diff_metadata_line(line: &str) -> bool {
 
 /// Parse JSON patch hunks, recovering numbered read output when present.
 pub fn parse_diff_hunks(diff: &str) -> Result<Vec<DiffHunk>, EditError> {
-	parse_hunks(diff, true)
+	parse_hunks(diff, HunkDialect::Json)
 }
 
-/// Codex `apply_patch` preserves numeric prefixes as literal content.
-pub(crate) fn parse_apply_patch_hunks(diff: &str) -> Result<Vec<DiffHunk>, EditError> {
-	parse_hunks(diff, false)
+/// Parse the Codex `apply_patch` update body of `path`.
+pub(crate) fn parse_apply_patch_hunks(diff: &str, path: &str) -> Result<Vec<DiffHunk>, EditError> {
+	parse_hunks(diff, HunkDialect::ApplyPatch { path })
 }
 
-fn parse_hunks(diff: &str, recover_line_numbers: bool) -> Result<Vec<DiffHunk>, EditError> {
+fn parse_hunks(diff: &str, dialect: HunkDialect<'_>) -> Result<Vec<DiffHunk>, EditError> {
+	// A diff written on Windows (or by a model emitting `\r\n`) would otherwise
+	// keep a trailing `\r` on every row: an old line then never matches exactly
+	// and the `\r` is written into the file as content.
+	let diff = normalize_to_lf(diff);
+	let diff = diff.as_ref();
 	let multi_file_count = count_multi_file_markers(diff);
 	if multi_file_count > 1 {
 		return Err(EditError::Apply(format!(
@@ -1203,7 +1324,7 @@ fn parse_hunks(diff: &str, recover_line_numbers: bool) -> Result<Vec<DiffHunk>, 
 			 multi-file markers."
 		)));
 	}
-	let normalized_diff = normalize_diff(diff);
+	let normalized_diff = normalize_diff_body(diff, dialect);
 	let lines = normalized_diff.split('\n').collect::<Vec<_>>();
 	let mut hunks = Vec::new();
 	let mut index = 0_usize;
@@ -1226,7 +1347,7 @@ fn parse_hunks(diff: &str, recover_line_numbers: bool) -> Result<Vec<DiffHunk>, 
 			&lines[index..],
 			u32::try_from(index + 1).unwrap_or(u32::MAX),
 			true,
-			recover_line_numbers,
+			dialect,
 		)?;
 		hunks.push(parsed.hunk);
 		index += parsed.lines_consumed;
@@ -1237,6 +1358,7 @@ fn parse_hunks(diff: &str, recover_line_numbers: bool) -> Result<Vec<DiffHunk>, 
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::modes::hashline::syntax::MAX_PARSED_SOURCE_BYTES;
 
 	fn source(path: &str) -> BlockContextSource<'_> {
 		BlockContextSource { path: Some(path), lang: None, streaming: false }
@@ -1416,6 +1538,31 @@ mod tests {
 				.collect::<Vec<_>>(),
 			[" 3|  const keep = 2;"]
 		);
+	}
+
+	#[test]
+	fn oversized_source_keeps_bracket_context_without_parsing() {
+		let filler = format!("    \"{}\",", "x".repeat(500));
+		let mut old = vec![
+			"{",
+			"  \"head\": {",
+			"    \"a\": 1,",
+			"    \"b\": 2,",
+			"    \"c\": 3,",
+			"    \"d\": 4",
+			"  },",
+		];
+		old.push("  \"filler\": [");
+		old.extend(std::iter::repeat_n(filler.as_str(), 10_000));
+		old.extend(["    \"end\"", "  ]", "}"]);
+		let mut new = old.clone();
+		new[2] = "    \"a\": 10,";
+		let (old, new) = (old.join("\n"), new.join("\n"));
+		assert!(old.len() > MAX_PARSED_SOURCE_BYTES);
+		let result = generate_diff_string(&old, &new, Some(1), &source("data.json"));
+		let lines = result.diff.split('\n').collect::<Vec<_>>();
+		assert!(lines.contains(&"+3|    \"a\": 10,"));
+		assert!(lines.contains(&" 7|  },"));
 	}
 
 	#[test]

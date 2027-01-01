@@ -1,16 +1,20 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, AssistantMessageEvent } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
+import { AgentSession } from "../../src/session/agent-session";
+import { SessionManager } from "../../src/session/session-manager";
 import { SubagentSpawnSignal } from "../../src/thread/subagent-spawn-signal";
 import {
 	prewarmSubagentWorker,
 	SubagentWorkerPool,
 	setSubagentWorkerPoolForTests,
 } from "../../src/thread/subagent-worker";
-import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { createInMemoryAuthStorage, stubTool } from "../helpers/agent-session-setup";
 
-function message(calls: Array<{ name: string; args?: string }>): AssistantMessage {
+function message(calls: Array<{ name: string }>): AssistantMessage {
 	return {
 		role: "assistant",
 		content: calls.map((call, index) => ({
@@ -57,37 +61,20 @@ function fired(signal: SubagentSpawnSignal, events: AssistantMessageEvent[]): Ar
 const ITEM = '{"agent":"task","task":"x"}';
 
 describe("SubagentSpawnSignal", () => {
-	it("reports one spawn when a task call starts streaming, then one per tasks[] item as soon as it opens", () => {
+	it("counts each streaming task as soon as it opens and resets on a new message", () => {
 		const signal = new SubagentSpawnSignal();
 		const events = stream([
 			{ name: "read", deltas: ['{"path":'] },
-			{
-				name: "task",
-				deltas: ['{"context":"c","tasks":[', ITEM, `,${ITEM}`, `,${ITEM.slice(0, 9)}`, `${ITEM.slice(9)}]}`],
-			},
+			{ name: "task", deltas: ['{"tasks":[', ITEM, `,${ITEM}`, `,${ITEM.slice(0, 9)}`, `${ITEM.slice(9)}]}`] },
+			{ name: "task", deltas: [] },
 		]);
-		// start, read start, read delta, task start (3: one spawn), item 1 (5: still one),
-		// item 2 (6), item 3 counts when its `{` streams (7), before it closes in the last delta (8).
 		expect(fired(signal, events)).toEqual([
 			[3, 1],
 			[6, 2],
 			[7, 3],
+			[9, 4],
 		]);
-		// A new message starts over; a single-task call is one spawn.
-		expect(fired(signal, stream([{ name: "task", deltas: ['{"agent":"task","task":"x"}'] }]))).toEqual([[1, 1]]);
-	});
-
-	it("adds up the spawning calls of one message", () => {
-		const signal = new SubagentSpawnSignal();
-		const events = stream([
-			{ name: "task", deltas: [`{"tasks":[${ITEM},${ITEM}]}`] },
-			{ name: "task", deltas: [] },
-		]);
-		expect(fired(signal, events)).toEqual([
-			[1, 1],
-			[2, 2],
-			[3, 3],
-		]);
+		expect(fired(signal, stream([{ name: "task", deltas: [ITEM] }]))).toEqual([[1, 1]]);
 	});
 
 	it("fires for an eval call only once its code calls agent() or workpool(), across delta boundaries", () => {
@@ -115,18 +102,65 @@ describe("prewarmSubagentWorker", () => {
 		};
 		try {
 			const settings = Settings.isolated();
-			const modelRegistry = new ModelRegistry(createInMemoryAuthStorage());
-			prewarmSubagentWorker(settings, modelRegistry, 8);
-			await nextImmediate();
-			expect(pool.workers()).toEqual([]);
-			prewarmSubagentWorker(settings, modelRegistry, 9);
-			expect(pool.workers()).toEqual([]);
-			await nextImmediate();
-			const [worker] = pool.workers();
-			if (!worker) throw new Error("prewarm started no worker");
-			await worker.ready;
-			expect(worker.runs).toBe(0);
+			const auth = createInMemoryAuthStorage();
+			const modelRegistry = new ModelRegistry(auth);
+			try {
+				prewarmSubagentWorker(settings, modelRegistry, 9);
+				expect(pool.workers()).toEqual([]);
+				await nextImmediate();
+				const [worker] = pool.workers();
+				if (!worker) throw new Error("prewarm started no worker");
+				await worker.ready;
+				expect(worker.runs).toBe(0);
+			} finally {
+				auth.close();
+			}
 		} finally {
+			pool.dispose();
+		}
+	});
+
+	it("counts the spawns of each assistant message of a session apart", async () => {
+		const pool = new SubagentWorkerPool({ maxWorkers: () => 4 });
+		setSubagentWorkerPoolForTests(pool);
+		const prewarm = spyOn(pool, "prewarm").mockImplementation(() => {});
+		const auth = createInMemoryAuthStorage();
+		auth.keys.setRuntime("mock", "test-key");
+		const batch = (turn: number, size: number) => ({
+			content: [
+				{
+					type: "toolCall" as const,
+					name: "task",
+					arguments: { tasks: Array.from({ length: size }, (_, item) => ({ task: `turn ${turn} item ${item}` })) },
+				},
+			],
+		});
+		// The last batch streams at the content index an earlier `read` call used.
+		const read = {
+			content: ["reading", { type: "toolCall" as const, name: "read", arguments: { path: "/x" } }],
+		};
+		const wide = { content: ["fanning out", ...batch(4, 9).content] };
+		const model = createMockModel({
+			responses: [batch(1, 4), batch(2, 4), read, wide, { content: ["done"] }],
+		});
+		const session = new AgentSession({
+			agent: new Agent({
+				getApiKey: () => "test-key",
+				initialState: { model, systemPrompt: ["Test"], tools: [stubTool("task"), stubTool("read")] },
+				streamFn: model.stream,
+			}),
+			sessionManager: SessionManager.inMemory(),
+			settings: Settings.isolated({ "compaction.enabled": false }),
+			modelRegistry: new ModelRegistry(auth),
+		});
+		try {
+			await session.prompt("fan out");
+			expect(model.calls).toHaveLength(5);
+			expect(prewarm.mock.calls.map(([expected]) => expected)).toEqual([1, 4, 1, 4, 1, 9]);
+		} finally {
+			prewarm.mockRestore();
+			await session.dispose();
+			auth.close();
 			pool.dispose();
 		}
 	});

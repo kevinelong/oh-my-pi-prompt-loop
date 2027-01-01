@@ -13,9 +13,14 @@ use std::{
 
 use napi::{JsString, Result};
 use napi_derive::napi;
+#[cfg(not(target_family = "wasm"))]
 use omp_shell::rayon_global_pool_available;
+#[cfg(not(target_family = "wasm"))]
 use rayon::prelude::*;
-use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet};
+use stencil_syntax::{
+	LinesWithEndings,
+	parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet},
+};
 
 use crate::{
 	js::{self, InlineStr},
@@ -30,10 +35,7 @@ use crate::{
 /// 255;255;255m`, 42 bytes — which the 47 usable bytes cover.
 pub type Color = InlineStr<48>;
 
-static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(|| {
-	syntect::dumps::from_uncompressed_data(include_bytes!(env!("OMP_SYNTAX_SET")))
-		.expect("bundled syntax set should match the syntect build")
-});
+static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(stencil_syntax::load);
 static SCOPE_MATCHERS: LazyLock<ScopeMatchers> = LazyLock::new(ScopeMatchers::new);
 
 // Thread-local cache for scope -> color index lookups
@@ -175,12 +177,15 @@ pub struct HighlightColors {
 	pub deleted:     Option<Color>,
 }
 
-/// Language alias mappings: (aliases, target syntax name).
-/// Used for languages not in syntect's default set or with non-standard names.
+/// Language alias mappings: (aliases, target syntax name), checked before the
+/// grammars' own names and extensions: they pick a grammar where several claim
+/// the same name or extension, and name grammars whose names differ.
 const LANG_ALIASES: &[(&[&str], &str)] = &[
 	(&["ts", "mts", "cts", "typescript"], "TypeScript"),
 	(&["tsx"], "TypeScriptReact"),
-	(&["js", "jsx", "javascript", "mjs", "cjs"], "JavaScript"),
+	// bat's set keeps syntect's old `JavaScript` beside `JavaScript (Babel)`;
+	// the old one never returns on deeply nested code (#21133).
+	(&["js", "jsx", "javascript", "mjs", "cjs"], "JavaScript (Babel)"),
 	(&["py", "python"], "Python"),
 	(&["rb", "ruby"], "Ruby"),
 	(&["jl", "julia"], "Julia"),
@@ -198,14 +203,14 @@ const LANG_ALIASES: &[(&[&str], &str)] = &[
 	(&["php"], "PHP"),
 	(&["sh", "bash", "zsh", "shell"], "Bash"),
 	(&["ps1", "powershell", "pwsh"], "PowerShell"),
-	(&["html", "htm", "vue", "svelte"], "HTML"),
+	(&["html", "htm"], "HTML"),
+	(&["vue"], "Vue Component"),
+	(&["svelte"], "Svelte"),
 	(&["astro"], "Astro"),
 	(&["css"], "CSS"),
 	(&["scss"], "SCSS"),
 	(&["sass"], "Sass"),
-	// No licensed Less grammar loads in syntect (the maintained one uses
-	// `extends`); SCSS shares its nesting, `//` comments and most syntax.
-	(&["less"], "SCSS"),
+	(&["less"], "Less"),
 	(&["json"], "JSON"),
 	(&["yaml", "yml"], "YAML"),
 	(&["toml"], "TOML"),
@@ -230,7 +235,8 @@ const LANG_ALIASES: &[(&[&str], &str)] = &[
 	(&["cmake", "cmakelists"], "CMake"),
 	(&["ini", "cfg", "conf", "config"], "INI"),
 	(&["diff", "patch"], "Diff"),
-	(&["gitignore", "gitattributes", "gitmodules"], "Git Ignore"),
+	(&["gitignore", "gitmodules"], "Git Ignore"),
+	(&["gitattributes"], "Git Attributes"),
 ];
 
 /// Find syntax name from alias table using case-insensitive comparison.
@@ -352,21 +358,14 @@ fn scope_to_color_index(scope: &ScopeStack) -> usize {
 
 /// Find the appropriate syntax for a language name.
 fn find_syntax<'a>(ss: &'a SyntaxSet, lang: &str) -> Option<&'a SyntaxReference> {
-	// Direct name/token match (syntect APIs are case-insensitive)
-	if let Some(syn) = ss.find_syntax_by_token(lang) {
-		return Some(syn);
+	if let Some(alias) = find_alias(lang) {
+		return ss
+			.find_syntax_by_name(alias)
+			.or_else(|| ss.find_syntax_by_token(alias));
 	}
-
-	// Extension-based match
-	if let Some(syn) = ss.find_syntax_by_extension(lang) {
-		return Some(syn);
-	}
-
-	// Alias lookup for languages not in syntect's default set
-	let alias = find_alias(lang)?;
-
-	ss.find_syntax_by_name(alias)
-		.or_else(|| ss.find_syntax_by_token(alias))
+	// Name or extension (syntect's token lookup is case-insensitive).
+	ss.find_syntax_by_token(lang)
+		.or_else(|| ss.find_syntax_by_extension(lang))
 }
 
 /// Highlight code and return ANSI-colored lines.
@@ -435,7 +434,7 @@ fn highlight_into(
 	palette: &[&str; 11],
 	result: &mut String,
 ) {
-	for line in syntect::util::LinesWithEndings::from(code) {
+	for line in LinesWithEndings::from(code) {
 		let Ok(ops) = parse_state.parse_line(line, ss) else {
 			// Parse error - append unhighlighted line and continue
 			result.push_str(line);
@@ -618,17 +617,20 @@ pub fn warm_highlighter() -> task::Promise<()> {
 				return;
 			};
 			let mut parse_state = ParseState::new(syntax);
-			for line in syntect::util::LinesWithEndings::from(code) {
+			for line in LinesWithEndings::from(code) {
 				if parse_state.parse_line(line, ss).is_err() {
 					break;
 				}
 			}
 		};
+		#[cfg(not(target_family = "wasm"))]
 		if rayon_global_pool_available() {
 			WARM_SNIPPETS.par_iter().for_each(warm);
 		} else {
 			WARM_SNIPPETS.iter().for_each(warm);
 		}
+		#[cfg(target_family = "wasm")]
+		WARM_SNIPPETS.iter().for_each(warm);
 		Ok(())
 	})
 }
@@ -668,21 +670,29 @@ impl HighlightStream {
 	/// Highlight the next chunk and advance parser state.
 	#[napi]
 	pub fn push(&mut self, chunk: JsString) -> Result<String> {
-		let chunk = js::utf8(chunk)?;
-		let Some((parse_state, scope_stack)) = self.state.as_mut() else {
-			return Ok(chunk.to_owned());
-		};
-		let mut result = String::with_capacity(chunk.len() * 2);
-		highlight_into(
-			&chunk,
-			&SYNTAX_SET,
-			parse_state,
-			scope_stack,
-			&palette(&self.colors),
-			&mut result,
-		);
-		Ok(result)
+		Ok(highlight_chunk(&js::utf8(chunk)?, &mut self.state, &self.colors))
 	}
+
+	/// Highlight a provisional tail without consuming it. The next push still
+	/// starts at the last committed line, even if the provisional line opened a
+	/// string or comment.
+	#[napi]
+	pub fn preview(&self, chunk: JsString) -> Result<String> {
+		Ok(highlight_chunk(&js::utf8(chunk)?, &mut self.state.clone(), &self.colors))
+	}
+}
+
+fn highlight_chunk(
+	chunk: &str,
+	state: &mut Option<(ParseState, ScopeStack)>,
+	colors: &HighlightColors,
+) -> String {
+	let Some((parse_state, scope_stack)) = state else {
+		return chunk.to_owned();
+	};
+	let mut result = String::with_capacity(chunk.len() * 2);
+	highlight_into(chunk, &SYNTAX_SET, parse_state, scope_stack, &palette(colors), &mut result);
+	result
 }
 
 /// Check if a language resolves to a grammar (by name, extension or alias),
@@ -709,21 +719,14 @@ pub fn get_supported_languages() -> Vec<String> {
 }
 
 #[cfg(test)]
-#[path = "syntaxes/builder.rs"]
-mod builder;
-
-#[cfg(test)]
 mod tests {
-	use std::{collections::BTreeSet, sync::LazyLock};
+	use std::collections::BTreeSet;
 
 	use super::*;
 
-	/// The syntax set `build.rs` serializes, rebuilt from source.
-	static SOURCE_SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(builder::build_syntax_set);
-
 	#[test]
-	fn generated_syntax_set_preserves_unique_supported_languages() {
-		let expected: BTreeSet<String> = SOURCE_SYNTAX_SET
+	fn supported_languages_lists_each_grammar_name_once() {
+		let expected: BTreeSet<String> = SYNTAX_SET
 			.syntaxes()
 			.iter()
 			.map(|syntax| syntax.name.clone())
@@ -735,9 +738,8 @@ mod tests {
 	}
 
 	#[test]
-	fn generated_syntax_set_preserves_highlighting() {
+	fn bundled_grammars_preserve_source_text() {
 		let colors = test_colors();
-		let ss = &*SOURCE_SYNTAX_SET;
 		let extra_snippets = [
 			("julia", "function greet(name)\n  # Unicode\n  println(\"héllo $name\")\nend\n"),
 			("nix", "let name = \"world\"; in { message = ''héllo ${name}''; }\n"),
@@ -749,24 +751,18 @@ mod tests {
 			),
 		];
 		for &(language, code) in WARM_SNIPPETS.iter().chain(extra_snippets.iter()) {
-			let syntax = find_syntax(ss, language).unwrap();
-			let mut parse_state = ParseState::new(syntax);
-			let mut scope_stack = ScopeStack::new();
-			let mut expected = String::new();
-			highlight_into(
-				code,
-				ss,
-				&mut parse_state,
-				&mut scope_stack,
-				&palette(&colors),
-				&mut expected,
-			);
-			assert_eq!(
-				highlight_code_impl(code, Some(language), &colors),
-				expected,
-				"generated grammar changed {language} highlighting"
-			);
+			let output = highlight_code_impl(code, Some(language), &colors);
+			assert!(output.contains("\x1b[39m"), "no highlighting for {language}");
+			assert_eq!(strip_test_colors(output), code, "{language} text changed");
 		}
+	}
+
+	fn strip_test_colors(output: String) -> String {
+		palette(&test_colors())
+			.into_iter()
+			.filter(|marker| !marker.is_empty())
+			.chain(["\x1b[39m"])
+			.fold(output, |text, marker| text.replace(marker, ""))
 	}
 
 	fn test_colors() -> HighlightColors {
@@ -846,12 +842,30 @@ mod tests {
 		] {
 			let syntax = find_syntax(ss, lang).unwrap_or_else(|| panic!("{lang}"));
 			let mut parse_state = ParseState::new(syntax);
-			for line in syntect::util::LinesWithEndings::from(code) {
+			for line in LinesWithEndings::from(code) {
 				assert!(parse_state.parse_line(line, ss).is_ok(), "{lang}: {line:?}");
 			}
 		}
 	}
 
+	/// Regression (#21133): unclosed `test('…', async () => {` lines nested
+	/// syntect's old JavaScript grammar past its stack cap, where it grew the
+	/// stack without consuming input and `highlightCode` never returned.
+	#[test]
+	fn deeply_nested_javascript_returns() {
+		let code = ["test('example', async () => {"; 20].join("\n");
+		let input = code.clone();
+		let (tx, rx) = std::sync::mpsc::channel();
+		std::thread::spawn(move || {
+			let _ = tx.send(highlight_code_impl(&input, Some("javascript"), &test_colors()));
+		});
+		let out = rx
+			.recv_timeout(std::time::Duration::from_secs(10))
+			.expect("highlighting nested JavaScript did not return");
+		let first = out.lines().next().unwrap();
+		assert!(first.contains("<s>"), "shallow lines lost highlighting: {first}");
+		assert_eq!(strip_test_colors(out), code);
+	}
 	/// Regression: code inside a Python f-string's `{…}` painted as string.
 	/// The grammar clears the `string` scope there (a `Clear` op, which was
 	/// dropped) and keeps `meta.string` around the whole literal (which counted

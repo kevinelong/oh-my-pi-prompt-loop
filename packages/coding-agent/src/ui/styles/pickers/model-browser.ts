@@ -19,63 +19,36 @@
  * whose `term.browser` is its {@link ModelBrowserState}; its widget routes
  * the pointer (wheel pans, motion hovers, a press selects then activates).
  */
-import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { defineRolePainter, type Hit } from "@oh-my-pi/pi-tui/term/paint";
+import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { scrollbar } from "@oh-my-pi/pi-tui/term/painters/picker";
 import { defineRoleWidget } from "@oh-my-pi/pi-tui/term/widgets";
 import { padTo, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
-import type {
-	DetailView,
-	ModelBrowserState,
-	ModelBrowserView,
-	ModelRowView,
-	PerfMode,
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
+import {
+	type DetailView,
+	type ModelBrowserState,
+	type ModelBrowserView,
+	type ModelRowView,
+	type PerfMode,
+	thinkingGlyph,
 } from "../../overlays/pickers/model-browser-state";
 import type { ConfiguredThinkingLevel } from "../../../utils/render-utils";
+import { segmentPalette } from "../segment-palette";
 import { caretField } from "./common";
+
+export * from "../segment-palette";
 
 /** Rows above the list window: the search row and a blank. */
 export const MODEL_LIST_TOP = 2;
-/** Rows under the list window: a blank and two detail rows. */
-export const MODEL_DETAIL_ROWS = 3;
 /** Row width from which the perf column shows speed. */
 const PERF_TPS_MIN_WIDTH = 76;
 /** Row width from which it also shows time-to-first-token. */
 const PERF_FULL_MIN_WIDTH = 96;
-/** Narrowest id cell kept before price, then context, drop. */
+/** Minimum name space to keep when adding optional row metadata. */
 const MIN_NAME_WIDTH = 16;
-
-/** Colors that tell ctrl+p segments apart, most preferred first. */
-const SEGMENT_COLORS = [
-	"accent",
-	"success",
-	"warning",
-	"error",
-	"mdCode",
-	"mdLink",
-	"syntaxString",
-	"syntaxKeyword",
-	"syntaxFunction",
-	"syntaxNumber",
-	"syntaxOperator",
-	"syntaxVariable",
-];
-
-/** Up to `count` segment colors that render distinctly in `theme` (at least `accent`). */
-export function segmentPalette(theme: Theme, count: number): string[] {
-	const palette: string[] = [];
-	const seen = new Set<string>();
-	for (const color of SEGMENT_COLORS) {
-		const sgr = theme.fgSgr(color);
-		if (seen.has(sgr)) continue;
-		seen.add(sgr);
-		palette.push(color);
-		if (palette.length >= count) break;
-	}
-	return palette;
-}
 
 /**
  * A segment track (the ctrl+p cycle, kind and role tabs): position-colored
@@ -122,11 +95,7 @@ function padLeft(text: string, width: number): string {
 
 /** The thinking glyph of a role chip in `theme`: ⦸ for off, the level's own (its first word) otherwise. */
 export function themeThinkingGlyph(theme: Theme, level: ConfiguredThinkingLevel): string {
-	if (level === ThinkingLevel.Inherit) return "";
-	if (level === ThinkingLevel.Off) return theme.symbols.symbol("status.disabled");
-	const symbol = theme.symbols.symbol(`thinking.${level === "auto" ? "autoPending" : level}`);
-	const space = symbol.indexOf(" ");
-	return space < 0 ? symbol : symbol.slice(0, space);
+	return thinkingGlyph(level, key => theme.symbols.symbol(key));
 }
 
 /** `🧠 71` intelligence cell. */
@@ -157,7 +126,7 @@ function windowColumns(theme: Theme, rows: readonly (ModelRowView | null)[], wid
 	for (const row of rows) {
 		if (!row) continue;
 		ctx = Math.max(ctx, visibleWidth(contextCell(theme, row)));
-		cost = Math.max(cost, visibleWidth(row.cost));
+		cost = Math.max(cost, visibleWidth(styledText(theme, row.cost)));
 		if (mode !== "off") {
 			intelligence = Math.max(intelligence, visibleWidth(intelligenceCell(theme, row)));
 			perf = Math.max(perf, visibleWidth(mode === "full" ? row.perf.full : row.perf.tps));
@@ -180,12 +149,16 @@ function modelRow(
 	if (!row) return `  ${theme.style("muted", "─".repeat(Math.max(0, width - 4)))}  `;
 	const symbols = theme.symbols;
 	const prefix = state.selected && view.focused ? `${theme.style("accent", symbols.symbol("nav.cursor"))} ` : "  ";
-	const provider = view.showProvider ? theme.style("dim", `${row.provider}/`) : "";
+	const providerPrefix =
+		view.providerPlacement === "prefix" && row.displayName === undefined
+			? theme.style("dim", `${providerDisplayName(row.provider)}/`)
+			: "";
+	const label = row.displayName ?? row.id;
 	const name = row.labelColor
-		? theme.fg(row.labelColor, row.id)
+		? theme.fg(row.labelColor, label)
 		: state.selected
-			? theme.style("accent", row.id)
-			: row.id;
+			? theme.style("accent", label)
+			: label;
 	const current = row.current ? ` ${theme.style("success", symbols.symbol("status.enabled"))}` : "";
 	const over = row.overContext ? ` ${symbols.symbol("status.disabled")} context>${row.overContext}` : "";
 	const cells: string[] = [];
@@ -194,17 +167,28 @@ function modelRow(
 	if (columns.perf > 0)
 		cells.push(theme.style("dim", padLeft(columns.mode === "full" ? row.perf.full : row.perf.tps, columns.perf)));
 	if (columns.ctx > 0) cells.push(theme.style("dim", padLeft(contextCell(theme, row), columns.ctx)));
-	if (columns.cost > 0) cells.push(theme.style("dim", padLeft(row.cost, columns.cost)));
+	if (columns.cost > 0) cells.push(theme.style("dim", padLeft(styledText(theme, row.cost), columns.cost)));
 	const used = columnsWidth([columns.intelligence, columns.perf, columns.ctx, columns.cost]);
 	const available = Math.max(1, width - used - (cells.length > 0 ? 1 : 0));
-	const left = truncate(`${prefix}${provider}${name}${current}${over}`, available, symbols.ellipsis);
+	let title = name;
+	if (view.providerPlacement === "suffix") {
+		const provider = `  ${providerDisplayName(row.provider)}`;
+		const nameWidth =
+			available - visibleWidth(prefix) - visibleWidth(provider) - visibleWidth(current) - visibleWidth(over);
+		if (nameWidth >= MIN_NAME_WIDTH || nameWidth >= visibleWidth(label)) {
+			title = `${truncate(name, nameWidth, symbols.ellipsis)}${theme.style("dim", provider)}`;
+		}
+	}
+	const left = truncate(`${prefix}${providerPrefix}${title}${current}${over}`, available, symbols.ellipsis);
 	const gap = " ".repeat(Math.max(0, available - visibleWidth(left)));
 	let line = cells.length > 0 ? `${left}${gap} ${cells.join("  ")}` : `${left}${gap}`;
 	if (row.overContext) {
 		// Dim the whole row past the cursor: over-context models stay selectable.
-		const plain = Bun.stripANSI(line);
+		// The price ends the line, dim already: left as painted, it keeps its strike.
+		const price = columns.cost > 0 ? cells.at(-1)! : "";
+		const plain = Bun.stripANSI(line.slice(0, line.length - price.length));
 		const lead = Bun.stripANSI(prefix).length;
-		line = `${prefix}${theme.style("dim", plain.slice(lead))}`;
+		line = `${prefix}${theme.style("dim", plain.slice(lead))}${price}`;
 	}
 	return state.hovered ? theme.bg("selectedBg", line) : line;
 }
@@ -213,10 +197,11 @@ function modelRow(
 function detailRows(theme: Theme, detail: DetailView | undefined, width: number): string[] {
 	if (!detail) return ["", ""];
 	const symbols = theme.symbols;
-	const facts = truncate(theme.style("muted", `  ${detail.facts.join(" · ")}`), width, symbols.ellipsis);
+	const line = detail.facts.map(fact => styledText(theme, fact)).join(" · ");
+	const facts = truncate(theme.style("muted", `  ${line}`), width, symbols.ellipsis);
 	if (detail.overContext) {
 		const [session, window] = detail.overContext;
-		const warning = `  ${symbols.symbol("status.disabled")} context ${session} exceeds ${window} limit · compacts with current model, then switches`;
+		const warning = `  ${symbols.symbol("status.disabled")} context ${session} exceeds ${window} limit · compacts before the next turn`;
 		return [facts, truncate(theme.style("warning", warning), width, symbols.ellipsis)];
 	}
 	const chips: string[] = [];

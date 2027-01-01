@@ -2,9 +2,9 @@
  * `write`: the file in a muted rounded frame tinted by state, headed
  * `✎ Write: icon path · N lines · made executable!` (the spinner while
  * working; no glyph while the call's spinner is stopped). The call follows
- * the streaming content (the last {@link STREAM_ROWS} lines while
+ * the streaming content (the last {@link STREAM_ROWS} rows while
  * collapsed, `streaming` in the bottom edge until the args are final); the
- * result shows the first {@link PREVIEW_ROWS} lines then `… N more lines`,
+ * result shows the first {@link PREVIEW_ROWS} rows then `… N more lines`,
  * the progress text while partial and the diagnostics tree.
  *
  * `write-card`: a URL write's status line (`⏳ IRC ➤ Reviewer`, `✔ Config:
@@ -21,12 +21,12 @@ import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { formatDuration } from "@oh-my-pi/pi-utils";
 import { nodePlain, nodeStyle } from "./agent-common";
 import { diagnosticsRows, fileLink, sectionDiagnostics, wrapGutterRow } from "./file-common";
-import { expandHint, frameInner, frameRows, isActive, spinnerGlyph, statusIcon } from "./frame";
+import { bracketed, expandHint, frameInner, frameRows, isActive, spinnerGlyph, statusIcon } from "./frame";
 import { defineToolLook, type ToolProps, toolProps } from "./look";
 
-/** Lines a collapsed result shows. */
+/** Wrapped rows a collapsed result shows. */
 const PREVIEW_ROWS = 6;
-/** Lines a collapsed streaming call shows (its tail). */
+/** Wrapped rows a collapsed streaming call shows (its tail). */
 const STREAM_ROWS = 12;
 /** Narrowest line-number gutter (stable while a file streams in). */
 const GUTTER_MIN = 3;
@@ -70,25 +70,35 @@ function sourceRows(cx: PaintContext, source: UiNode, term: WriteTerm, expanded:
 	const lines = text.split("\n");
 	const total = lines.length;
 	const gutter = Math.max(GUTTER_MIN, String(total).length);
+	// Highlight from the top so the streaming tail keeps the file's lexical state.
+	const highlighted = term.call
+		? codeLines(theme, text, lang ?? "text", term.streaming === true)
+		: highlightCode(expanded ? text : lines.slice(0, PREVIEW_ROWS).join("\n"), lang, theme);
+	const wrapLine = (line: string, i: number) => wrapGutterRow(theme, i + 1, gutter, replaceTabs(line), inner);
+	if (expanded) return highlighted.flatMap(wrapLine);
+
 	const rows: string[] = [];
-	if (term.call) {
-		if (total === 1 && lines[0] === "") return [];
-		const start = expanded ? 0 : Math.max(0, total - STREAM_ROWS);
-		// Highlight from the top so the shown tail keeps the file's lexical state.
-		const highlighted = codeLines(theme, text, lang ?? "text", term.streaming === true).slice(start);
-		if (start > 0) rows.push(theme.fg("dim", `… (${start} earlier line${start === 1 ? "" : "s"})`));
-		highlighted.forEach((line, i) =>
-			rows.push(...wrapGutterRow(theme, start + i + 1, gutter, replaceTabs(line), inner)),
-		);
-		return rows;
+	const limit = term.call ? STREAM_ROWS : PREVIEW_ROWS;
+	let shown = 0;
+	let clipped = false;
+	while (shown < highlighted.length && rows.length < limit) {
+		const i = term.call ? highlighted.length - 1 - shown : shown;
+		const wrapped = wrapLine(highlighted[i]!, i);
+		const room = limit - rows.length;
+		if (term.call) rows.unshift(...wrapped.slice(-room));
+		else rows.push(...wrapped.slice(0, room));
+		clipped = wrapped.length > room;
+		shown++;
 	}
-	const shown = expanded ? total : Math.min(total, PREVIEW_ROWS);
-	highlightCode(lines.slice(0, shown).join("\n"), lang, theme).forEach((line, i) =>
-		rows.push(...wrapGutterRow(theme, i + 1, gutter, replaceTabs(line), inner)),
-	);
 	const hidden = total - shown;
-	if (!expanded && hidden > 0)
-		rows.push(theme.fg("dim", `… ${hidden} more line${hidden === 1 ? "" : "s"} ${expandHint(theme)}`));
+	if (!clipped && hidden === 0) return rows;
+	if (term.call) {
+		const marker = hidden > 0 ? `… (${hidden} earlier line${hidden === 1 ? "" : "s"})` : "…";
+		rows.unshift(theme.fg("dim", marker));
+	} else {
+		const marker = hidden > 0 ? `… ${hidden} more line${hidden === 1 ? "" : "s"}` : "…";
+		rows.push(theme.fg("dim", `${marker} ${expandHint(theme)}`));
+	}
 	return rows;
 }
 
@@ -97,7 +107,8 @@ function fileHead(cx: PaintContext, props: ToolProps, term: WriteTerm): string {
 	const failed = props.tone === "error" || props.status === "error";
 	let glyph = "";
 	if (failed) glyph = theme.fg("error", theme.symbols.symbol("status.error"));
-	else if (term.call) glyph = cx.reduceMotion || !term.spinning ? "" : spinnerGlyph(cx);
+	else if (props.status === "cancelled") glyph = theme.fg("muted", theme.symbols.symbol("status.pending"));
+	else if (term.call) glyph = cx.spinnerInterval === 0 || !term.spinning ? "" : spinnerGlyph(cx);
 	else if (isActive(props)) glyph = spinnerGlyph(cx);
 	else glyph = theme.fg("accent", theme.symbols.symbol("tool.write"));
 	const rawPath = term.path ?? "";
@@ -166,6 +177,7 @@ defineToolLook("write", { paint: paintWrite, margin: true, animated: true });
 // ─── URL write cards ────────────────────────────────────────────────────────
 
 interface CardTerm {
+	readonly message?: boolean;
 	readonly card?: {
 		readonly icon: "pending" | "error" | "success" | "warning" | "aborted" | "irc";
 		readonly title: string;
@@ -207,12 +219,15 @@ function looseSpans(theme: Theme, spans: readonly TspSpan[]): string {
 }
 
 /**
- * A message quoted behind a dim rail. A peer message (`width` given) shows
- * whole and wrapped once expanded, its collapsed rows cut to the card; a
- * process input keeps a fixed budget.
+ * A message quoted behind a dim rail. When receipt branches follow (`spine`),
+ * the rail is the tree spine they continue, so the rail and `├─` stay one
+ * line; otherwise it is the preset's quote border. A peer message (`width`
+ * given) shows whole and wrapped once expanded, its collapsed rows cut to the
+ * card; a process input keeps a fixed budget.
  */
-function quoteRows(theme: Theme, body: string, expanded: boolean, width?: number): string[] {
-	const prefix = `  ${theme.fg("dim", theme.symbols.symbol("md.quoteBorder"))} `;
+function quoteRows(theme: Theme, body: string, spine: boolean, expanded: boolean, width?: number): string[] {
+	const rail = theme.symbols.symbol(spine ? "tree.vertical" : "md.quoteBorder");
+	const prefix = `  ${theme.fg("dim", rail)} `;
 	const source = body.split("\n").filter(line => line.trim());
 	const whole = expanded && width !== undefined;
 	const shown = whole ? source : source.slice(0, expanded ? QUOTE_EXPANDED : QUOTE_COLLAPSED);
@@ -250,20 +265,20 @@ function receiptRows(theme: Theme, list: UiNode, expanded: boolean): string[] {
 		const branch = theme.symbols.symbol(
 			index === shown.length - 1 && shown.length === items.length ? "tree.last" : "tree.branch",
 		);
-		let row = `${theme.fg("dim", branch)} ${theme.fg("toolOutput", props.label?.[0]?.t ?? "")} ${theme.fg(outcome?.s ?? "success", `⟦${outcome?.t ?? ""}⟧`)}`;
+		let row = `  ${theme.fg("dim", branch)} ${theme.fg("toolOutput", props.label?.[0]?.t ?? "")} ${theme.fg(outcome?.s ?? "success", bracketed(theme, outcome?.t ?? ""))}`;
 		const error = props.detail?.[0]?.t;
-		if (error) row += ` ${theme.fg("error", `— ${error}`)}`;
+		if (error) row += ` ${theme.fg("error", `${theme.symbols.symbol("format.dash")} ${error}`)}`;
 		return row;
 	});
 	const hidden = items.length - shown.length;
 	if (hidden > 0)
 		rows.push(
-			`${theme.fg("dim", theme.symbols.symbol("tree.last"))} ${theme.fg("muted", `… ${hidden} more recipients`)}`,
+			`  ${theme.fg("dim", theme.symbols.symbol("tree.last"))} ${theme.fg("muted", `… ${hidden} more recipients`)}`,
 		);
 	return rows;
 }
 
-/** Cancelled jobs: `└─ ⏹ ⟦bash⟧ build-42 Build assets 2.0s ⟦cancelled⟧`. */
+/** Cancelled jobs: `  └─ ⏹ ⟦bash⟧ build-42 Build assets 2.0s ⟦cancelled⟧`. */
 function cancelledRows(cx: PaintContext, list: UiNode): string[] {
 	const theme = cx.theme;
 	const items = list.children();
@@ -274,9 +289,9 @@ function cancelledRows(cx: PaintContext, list: UiNode): string[] {
 			detail?: TspSpan[];
 			term?: { status?: string; durationMs?: number };
 		};
-		const branch = theme.fg("dim", theme.symbols.symbol(index === items.length - 1 ? "tree.last" : "tree.branch"));
+		const branch = `  ${theme.fg("dim", theme.symbols.symbol(index === items.length - 1 ? "tree.last" : "tree.branch"))}`;
 		const outcome = props.value?.[0];
-		const badge = theme.fg(outcome?.s ?? "warning", `⟦${outcome?.t ?? ""}⟧`);
+		const badge = theme.fg(outcome?.s ?? "warning", bracketed(theme, outcome?.t ?? ""));
 		const job = props.term;
 		if (!job) return `${branch} ${theme.fg("toolOutput", props.label?.[0]?.t ?? "")} ${badge}`;
 		const status = job.status;
@@ -291,7 +306,7 @@ function cancelledRows(cx: PaintContext, list: UiNode): string[] {
 						: "success",
 		);
 		const typeColor = status === "failed" ? "error" : status === "cancelled" ? "warning" : "accent";
-		const type = theme.fg(typeColor, `⟦${props.label?.[0]?.t ?? ""}⟧`);
+		const type = theme.fg(typeColor, bracketed(theme, props.label?.[0]?.t ?? ""));
 		const id = theme.fg("toolOutput", props.label?.[2]?.t ?? "");
 		const label = theme.fg("dim", props.detail?.[0]?.t ?? "");
 		return `${branch} ${icon} ${type} ${id} ${label} ${theme.fg("dim", formatDuration(job.durationMs ?? 0))} ${badge}`;
@@ -301,16 +316,20 @@ function cancelledRows(cx: PaintContext, list: UiNode): string[] {
 function paintCard(node: UiNode, cx: PaintContext): Block {
 	const props = toolProps(node);
 	const theme = cx.theme;
-	const card = ((props.term ?? {}) as CardTerm).card;
-	if (!card) return { rows: [] };
-	let head = `${cardIcon(theme, card.icon)} ${theme.fg("accent", card.title)}`;
+	const term = (props.term ?? {}) as CardTerm;
+	const { card } = term;
+	if (!card) return EMPTY_BLOCK;
+	const message = term.message === true;
+	const title = message ? `IRC ${theme.symbols.symbol("nav.selected")} ${card.title}` : card.title;
+	let head = `${cardIcon(theme, card.icon)} ${theme.fg("accent", title)}`;
 	if (card.description) head += `: ${theme.fg("muted", card.description)}`;
 	const meta = (card.meta ?? []).map(span => theme.style(span.s, span.t));
 	if (meta.length > 0) head += ` ${theme.fg("dim", meta.join(theme.fg("dim", " · ")))}`;
-	for (const badge of card.badges ?? []) head += ` ${theme.fg(badge.color, `⟦${badge.label}⟧`)}`;
+	for (const badge of card.badges ?? []) head += ` ${theme.fg(badge.color, bracketed(theme, badge.label))}`;
 	const rows = [head];
 	// The transcript's expand state: a live call stays unfolded natively while its body streams.
 	const expanded = props.term?.expanded === true;
+	const spine = node.children().some(child => child.kind === "list");
 	for (const child of node.children()) {
 		const childProps = child.props() as {
 			role?: string;
@@ -320,12 +339,10 @@ function paintCard(node: UiNode, cx: PaintContext): Block {
 			rows.push(...cancelledRows(cx, child));
 		else if (child.kind === "list") rows.push(...receiptRows(theme, child, expanded));
 		else if (childProps.role === "omp.tool.proc.preview")
-			rows.push(
-				...quoteRows(theme, nodePlain(child), expanded, card.title.startsWith("IRC") ? cx.width : undefined),
-			);
+			rows.push(...quoteRows(theme, nodePlain(child), spine, expanded, message ? cx.width : undefined));
 		else if (childProps.role === "omp.tool.error") rows.push(errorDetail(theme, nodePlain(child)));
 		else if (nodeStyle(child) === "muted" && childProps.spans?.length === 1)
-			rows.push(theme.fg("muted", nodePlain(child)));
+			rows.push(`  ${theme.fg("muted", nodePlain(child))}`);
 		else rows.push(`  ${looseSpans(theme, childProps.spans ?? [])}`);
 	}
 	return { rows: rows.map(row => truncate(row, cx.width)) };

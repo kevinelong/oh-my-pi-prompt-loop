@@ -27,7 +27,7 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
-base64.workspace = true
+stencil-encoding.workspace = true
 blake3.workspace = true
 bstr.workspace = true
 bytes.workspace = true
@@ -44,9 +44,8 @@ omp-builtins.workspace = true
 omp-vcs.workspace = true
 omp-vfs.workspace = true
 postcard.workspace = true
-rpds.workspace = true
 regex.workspace = true
-serde.workspace = true
+serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 smallvec.workspace = true
 strum.workspace = true
@@ -62,7 +61,6 @@ libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
-winreg.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
@@ -86,4 +84,7 @@ name = "memory"
 harness = false
 [[bench]]
 name = "sys_spawn"
+harness = false
+[[bench]]
+name = "warm_python"
 harness = false

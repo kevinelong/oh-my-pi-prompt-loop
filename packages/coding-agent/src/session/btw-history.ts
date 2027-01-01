@@ -4,15 +4,20 @@ import { type } from "@oh-my-pi/omptype";
 import { type BtwHistoryRecord, type BtwHistoryTurn, getBtwLatestTurn } from "./btw-history-model";
 import { acquireFileLock, type FileLockHandle, isEnoent, logger, toError } from "@oh-my-pi/pi-utils";
 import { writeFileAtomically } from "../utils/atomic-file";
+import { BTW_HISTORY_DIR } from "./artifacts-dir-entries";
 
 export {
 	type BtwHistoryRecord,
 	type BtwHistoryTurn,
+	type BtwInjectResolution,
+	formatBtwConversation,
 	getBtwCopyText,
+	getBtwInject,
 	getBtwLatestTurn,
 	getBtwRecordInject,
 	getBtwTurns,
 	getBtwTurnKey,
+	resolveBtwInject,
 } from "./btw-history-model";
 
 const imageSchema = type({ type: "'image'", data: "string", mimeType: "string" });
@@ -44,6 +49,20 @@ function parseRecord(value: unknown): BtwHistoryRecord {
 		throw new Error("Invalid BTW history record id");
 	}
 	return result;
+}
+
+export type SavedBtwTurn = Omit<BtwHistoryTurn, "thinking">;
+
+/** A topic in its released shape, on disk and for RPC hosts, which both reject unknown keys. */
+export type SavedBtwRecord = Omit<BtwHistoryRecord, "title" | "thinking" | "followUps"> & {
+	followUps?: readonly SavedBtwTurn[];
+};
+
+/** `record` without what only the TUI shows: its `title` heading and its turns' thinking. */
+export function savedBtwRecord(record: BtwHistoryRecord): SavedBtwRecord {
+	const { title: _title, thinking: _thinking, followUps, ...saved } = record;
+	if (!followUps) return saved;
+	return { ...saved, followUps: followUps.map(({ thinking: _turnThinking, ...turn }) => turn) };
 }
 
 function snapshotRecord(record: BtwHistoryRecord, recover = false): BtwHistoryRecord {
@@ -102,7 +121,7 @@ async function readTitle(filePath: string): Promise<string | undefined> {
 }
 
 function historyDirectory(artifactsDir: string, scope: string | undefined): string {
-	const root = path.join(artifactsDir, "btw-history");
+	const root = path.join(artifactsDir, BTW_HISTORY_DIR);
 	if (scope === undefined) return root;
 	// Session ids come from session headers; never let one escape the history root.
 	const segment = /^[\w-]+$/.test(scope) ? scope : new Bun.CryptoHasher("sha256").update(scope).digest("hex");
@@ -182,9 +201,9 @@ export class BtwHistoryStore {
 	async #upsert(record: BtwHistoryRecord, retry: boolean): Promise<void> {
 		if (this.#writeError && !retry) throw this.#writeError;
 		// Capture before yielding: callers may keep mutating their streaming record.
-		const { title, ...fields } = record;
-		const saved = snapshotRecord(parseRecord(fields));
-		const snapshot = title === undefined ? saved : Object.freeze({ ...saved, title });
+		const { title } = record;
+		const saved = parseRecord(savedBtwRecord(record));
+		const snapshot = snapshotRecord(record);
 		if (this.#directory === undefined) {
 			this.#records.set(snapshot.id, snapshot);
 			this.#refreshSnapshot();

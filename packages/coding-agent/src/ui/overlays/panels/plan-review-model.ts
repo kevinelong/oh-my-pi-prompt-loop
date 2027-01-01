@@ -14,6 +14,7 @@ import type { Accessor, TextEdit } from "@oh-my-pi/pi-tui";
 import { signal, untrack } from "@oh-my-pi/pi-tui";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import { APPROVE_ARM_MS } from "../../../modes/view-model/overlays/approval-dialog";
 import type {
 	PlanReviewAnnotationState,
 	PlanReviewOverlayChoice,
@@ -30,6 +31,7 @@ import {
 	resolveLineRow,
 	sectionAt,
 } from "./plan-review-frame";
+import { applyEdit, isDownKey, isUpKey, stepChooser } from "./common";
 import { joinPlanSections, type PlanSection, parsePlanSections, sectionDeletionSpan } from "./plan-sections";
 import { matchesSelectCancel, selectKeyId } from "../../../config/keybindings/matchers";
 
@@ -42,6 +44,9 @@ export interface PlanReviewSlider {
 	readonly segments: readonly { readonly label: string; readonly detail?: string }[];
 	onChange?(index: number): void;
 }
+
+/** How long the notice about an approval that came too early stays up. */
+const EARLY_APPROVAL_NOTICE_MS = 3_000;
 
 /** What the review reports to its owner. */
 export interface PlanReviewCallbacks {
@@ -113,6 +118,9 @@ export interface NoteRef {
 	readonly annotationIndex: number;
 }
 
+/** The body geometry the annotation cursor is placed in. */
+type CursorFrame = Pick<PlanFrame, "maxOffset" | "regionRows" | "body">;
+
 /** What a new note is on: a body row or a whole section (`row` null). */
 export type NoteTarget = BodyAnchor | { readonly sectionIndex: number; readonly row: null; readonly context: null };
 
@@ -161,9 +169,18 @@ export class PlanReviewModel {
 	tocCursor = 0;
 	/** Where the body is scrolled, as a share of its range. */
 	progress = 0;
+	/**
+	 * The annotation cursor: how many rows below the scroll top it sits (0 is the top row). Any change to the body
+	 * geometry resets it to the top row (see {@link #geometry}).
+	 */
+	#inView = 0;
+	/** The body geometry the cursor was last placed in (view size and row count). */
+	#geometry = "";
 	hovered: number | undefined;
 	committed = false;
 	committedLabel: string | undefined;
+	/** One line above the key hints: the last successful local export, or an approval that came too early. */
+	notice: { readonly tone: "success" | "warning"; readonly text: string } | undefined;
 	/** The note editor (open while annotating). */
 	annotating = false;
 	draft = { text: "", cursor: 0 };
@@ -179,6 +196,7 @@ export class PlanReviewModel {
 	#undo: UndoEntry[] = [];
 	/** A delete or undo moves the body to the Contents cursor's section once, when next drawn. */
 	#pendingScrub = false;
+	readonly #openedAt = Date.now();
 	#seq = 0;
 	#rev = 0;
 
@@ -209,11 +227,25 @@ export class PlanReviewModel {
 		this.rev.set(++this.#rev);
 	}
 
+	/** Report a completed export while the terminal review obscures the transcript. */
+	setSaveNotice(message: string): void {
+		this.notice = { tone: "success", text: message };
+		this.touch();
+	}
+
 	// ─── Geometry ───────────────────────────────────────────────────────────
 
 	/** The terminal face at `width` × `height`. */
 	frame(width: number, height: number, theme: Theme): PlanFrame {
 		this.#settle();
+		const first = planFrame(this, width, height, theme);
+		// A resize, reflow or footer change moves the rows the cursor counted from: the annotation goes back to the top visible row.
+		const geometry = `${width}x${height}x${first.body.anchors.length}x${first.regionRows}`;
+		if (geometry === this.#geometry) return first;
+		this.#geometry = geometry;
+		// Only a cursor below the top row was drawn somewhere the reset moves it from.
+		if (this.#inView === 0) return first;
+		this.#inView = 0;
 		return planFrame(this, width, height, theme);
 	}
 
@@ -241,14 +273,44 @@ export class PlanReviewModel {
 		return frame.maxOffset > 0 ? Math.round(this.progress * frame.maxOffset) : 0;
 	}
 
+	/** Scroll the body to `offset`; the annotation cursor goes back to the top row. */
 	#scrollTo(frame: PlanFrame, offset: number): void {
 		const clamped = Math.max(0, Math.min(Math.trunc(offset), frame.maxOffset));
 		if (frame.maxOffset > 0) this.progress = clamped / frame.maxOffset;
+		this.#inView = 0;
 	}
 
 	#scrollBy(delta: number): void {
 		const frame = this.reference();
 		this.#scrollTo(frame, this.offsetIn(frame) + delta);
+	}
+
+	/** The last body row a view whose top row is `top` shows. */
+	#viewBottom(frame: CursorFrame, top: number): number {
+		return Math.min(frame.body.anchors.length - 1, top + Math.max(0, frame.regionRows - 1));
+	}
+
+	/**
+	 * The body row the annotation cursor is on. It starts at the top row and stays inside the view. The scroll
+	 * stops at the last page, so the cursor walks the rows below the top to reach the plan's final lines.
+	 */
+	cursorRow(frame: CursorFrame): number {
+		const top = this.offsetIn(frame);
+		return Math.max(top, Math.min(this.#viewBottom(frame, top), top + this.#inView));
+	}
+
+	/** Put the annotation cursor on body row `row` while the view's top row is `top`. */
+	#setNote(frame: PlanFrame, top: number, row: number): void {
+		this.#inView = Math.max(top, Math.min(this.#viewBottom(frame, top), row)) - top;
+	}
+
+	/** Scroll the body by `delta` rows and move the annotation cursor by the same amount, kept inside the view. */
+	#moveBody(delta: number): void {
+		const frame = this.reference();
+		const row = this.cursorRow(frame) + delta;
+		const top = Math.max(0, Math.min(this.offsetIn(frame) + delta, frame.maxOffset));
+		this.#scrollTo(frame, top);
+		this.#setNote(frame, top, row);
 	}
 
 	/** The Contents entry of the last section starting at or above the scroll (`offsets`: each section's first body row). */
@@ -700,17 +762,34 @@ export class PlanReviewModel {
 		return { label: entry.kind === "refine" ? entry.label : "Save" };
 	}
 
+	/** Commit an approval from a key or button, unless the review opened too recently for it to be meant. */
+	#approve(choice: PlanReviewOverlayChoice): void {
+		if (Date.now() - this.#openedAt >= APPROVE_ARM_MS) return this.#commit(choice.id, choice.label);
+		const notice = {
+			tone: "warning",
+			text: "Not approved: the plan had just opened. Press again to approve.",
+		} as const;
+		this.notice = notice;
+		this.touch();
+		setTimeout(() => {
+			if (this.notice !== notice) return;
+			this.notice = undefined;
+			this.touch();
+		}, EARLY_APPROVAL_NOTICE_MS).unref();
+	}
+
 	#commit(id: string, label: string): void {
 		this.committed = true;
 		this.committedLabel = label;
 		this.callbacks.onPick(id);
 	}
 
-	#runEntry(index: number): void {
+	#runEntry(index: number, options?: { fromKey?: boolean }): void {
 		const entry = this.entries()[index];
 		if (!entry || this.isDisabled(index)) return;
 		if (entry.kind === "save") this.callbacks.onSave?.(this.content());
 		else if (entry.kind === "refine") this.#commit(entry.id, entry.label);
+		else if (options?.fromKey) this.#approve(entry.choice);
 		else this.#commit(entry.choice.id, entry.choice.label);
 	}
 
@@ -720,7 +799,7 @@ export class PlanReviewModel {
 			return;
 		}
 		const choice = this.choices.find(candidate => candidate.disabled === undefined);
-		if (choice) this.#commit(choice.id, choice.label);
+		if (choice) this.#approve(choice);
 	}
 
 	#cancel(): void {
@@ -736,6 +815,7 @@ export class PlanReviewModel {
 		this.#setSections(plan);
 		this.#restore(state);
 		this.progress = 0;
+		this.#inView = 0;
 		this.tocCursor = 0;
 		this.deleted = [];
 		this.#undo = [];
@@ -853,14 +933,6 @@ export class PlanReviewModel {
 		return true;
 	}
 
-	#isUp(id: string, text: string | undefined): boolean {
-		return id === "up" || text === "k";
-	}
-
-	#isDown(id: string, text: string | undefined): boolean {
-		return id === "down" || text === "j";
-	}
-
 	/** Keys under the native dock: Enter runs the main button, ←/→ the model, ↑/↓/d the Contents, u undoes. */
 	#dockKey(id: string, text: string | undefined, raw: string): void {
 		if (id === "enter" || raw === "\n") return this.#runMain();
@@ -869,8 +941,8 @@ export class PlanReviewModel {
 		if (text === "u") return this.#undoLast();
 		if (!this.sidebarShown()) return;
 		this.#enterToc();
-		if (this.#isUp(id, text)) this.#moveToc(-1);
-		else if (this.#isDown(id, text)) this.#moveToc(1);
+		if (isUpKey(id, text)) this.#moveToc(-1);
+		else if (isDownKey(id, text)) this.#moveToc(1);
 		else if (text === "d" || id === "delete") this.#deleteSection();
 		else if (!this.nativeDoc && text === "a") this.#annotateSection();
 		else if (!this.nativeDoc && text === "e") this.#editNote();
@@ -899,13 +971,13 @@ export class PlanReviewModel {
 		const right = id === "right" || (this.slider !== undefined && text === "l");
 		if (left) return this.#moveSlider(-1);
 		if (right) return this.#moveSlider(1);
-		if (this.#isUp(id, text)) {
+		if (isUpKey(id, text)) {
 			if (this.selected === this.#firstEnabled()) this.#setFocus("body");
 			else this.#moveSelection(-1);
 			return;
 		}
-		if (this.#isDown(id, text)) return this.#moveSelection(1);
-		if (id === "enter") return this.#runEntry(this.selected);
+		if (isDownKey(id, text)) return this.#moveSelection(1);
+		if (id === "enter") return this.#runEntry(this.selected, { fromKey: true });
 		this.#scrollKey(id, text);
 	}
 
@@ -916,16 +988,18 @@ export class PlanReviewModel {
 			return;
 		}
 		if (id === "right" || text === "l" || id === "enter") return this.#setFocus("actions");
-		if (this.#isUp(id, text)) {
+		if (isUpKey(id, text)) {
 			const frame = this.reference();
-			if (this.offsetIn(frame) <= 0 && this.sidebarShown()) this.#setFocus("toc");
-			else this.#scrollTo(frame, this.offsetIn(frame) - 1);
+			const row = this.cursorRow(frame);
+			if (this.offsetIn(frame) <= 0 && row <= 0 && this.sidebarShown()) this.#setFocus("toc");
+			else this.#moveBody(-1);
 			return;
 		}
-		if (this.#isDown(id, text)) {
+		if (isDownKey(id, text)) {
 			const frame = this.reference();
-			if (this.offsetIn(frame) >= frame.maxOffset) this.#setFocus("actions");
-			else this.#scrollTo(frame, this.offsetIn(frame) + 1);
+			const row = this.cursorRow(frame);
+			if (this.offsetIn(frame) >= frame.maxOffset && row >= frame.body.anchors.length - 1) this.#setFocus("actions");
+			else this.#moveBody(1);
 			return;
 		}
 		this.#scrollKey(id, text);
@@ -935,33 +1009,39 @@ export class PlanReviewModel {
 	#scrollKey(id: string, text: string | undefined): void {
 		const frame = this.reference();
 		const offset = this.offsetIn(frame);
+		const page = Math.max(1, frame.regionRows - 1);
 		switch (id) {
 			case "shift+up":
 				return this.#scrollTo(frame, offset - FAST_ROWS);
 			case "shift+down":
 				return this.#scrollTo(frame, offset + FAST_ROWS);
 			case "up":
-				return this.#scrollTo(frame, offset - 1);
+				return this.#moveBody(-1);
 			case "down":
-				return this.#scrollTo(frame, offset + 1);
+				return this.#moveBody(1);
 			case "pageUp":
-				return this.#scrollTo(frame, offset - Math.max(1, frame.regionRows - 1));
+				return this.#scrollTo(frame, offset - page);
 			case "pageDown":
-				return this.#scrollTo(frame, offset + Math.max(1, frame.regionRows - 1));
+				return this.#scrollTo(frame, offset + page);
 			case "home":
-				this.progress = 0;
-				return;
+				return this.#jumpBody(frame, false);
 			case "end":
-				this.progress = 1;
-				return;
+				return this.#jumpBody(frame, true);
 		}
-		if (text === "g") this.progress = 0;
-		else if (text === "G") this.progress = 1;
+		if (text === "g") this.#jumpBody(frame, false);
+		else if (text === "G") this.#jumpBody(frame, true);
+	}
+
+	/** Jump to the top, or to the last page with the annotation cursor on the plan's final row. */
+	#jumpBody(frame: PlanFrame, end: boolean): void {
+		this.progress = end ? 1 : 0;
+		if (end) this.#setNote(frame, this.offsetIn(frame), frame.body.anchors.length - 1);
+		else this.#inView = 0;
 	}
 
 	#tocKey(id: string, text: string | undefined): void {
-		if (this.#isUp(id, text)) return this.#moveToc(-1);
-		if (this.#isDown(id, text)) {
+		if (isUpKey(id, text)) return this.#moveToc(-1);
+		if (isDownKey(id, text)) {
 			if (this.tocCursor >= this.toc.length - 1) this.#setFocus("actions");
 			else this.#moveToc(1);
 			return;
@@ -1001,6 +1081,11 @@ export class PlanReviewModel {
 		}
 		for (let i = span.length - 1; i >= 0; i--) this.sections.splice(span[i]!, 1);
 		this.#rebuildToc();
+		this.#planEdited();
+	}
+
+	/** After a structural edit: clamp the Contents cursor, report the new plan, refresh feedback, rescrub the view. */
+	#planEdited(): void {
 		this.tocCursor = Math.min(this.tocCursor, Math.max(0, this.toc.length - 1));
 		this.callbacks.onPlanEdited?.(this.content());
 		this.#feedbackChanged();
@@ -1015,10 +1100,7 @@ export class PlanReviewModel {
 			section.annotations = entry.annotations[i]?.map(annotation => ({ ...annotation })) ?? [];
 		});
 		this.deleted = [...entry.deleted];
-		this.tocCursor = Math.min(this.tocCursor, Math.max(0, this.toc.length - 1));
-		this.callbacks.onPlanEdited?.(this.content());
-		this.#feedbackChanged();
-		this.#pendingScrub = true;
+		this.#planEdited();
 	}
 
 	// ─── Note editor ────────────────────────────────────────────────────────
@@ -1029,16 +1111,16 @@ export class PlanReviewModel {
 		this.#openEditor({ sectionIndex, row: null, context: null });
 	}
 
-	/** The body row at the top of the terminal's view. */
-	#topAnchor(): BodyAnchor | undefined {
+	/** The body row the annotation cursor is on (the top row until the cursor moves). */
+	#cursorAnchor(): BodyAnchor | undefined {
 		const frame = this.reference();
 		const anchors = frame.body.anchors;
 		if (anchors.length === 0) return undefined;
-		return anchors[Math.max(0, Math.min(anchors.length - 1, this.offsetIn(frame)))];
+		return anchors[this.cursorRow(frame)];
 	}
 
 	#annotateBody(): void {
-		const anchor = this.#topAnchor();
+		const anchor = this.#cursorAnchor();
 		if (anchor) this.#openEditor(anchor);
 	}
 
@@ -1077,11 +1159,9 @@ export class PlanReviewModel {
 
 	/** An edit of the note draft. */
 	editDraft(edit: TextEdit): void {
-		if (!this.annotating || edit.len !== this.draft.text.length) return;
-		this.draft = {
-			text: `${this.draft.text.slice(0, edit.from)}${edit.text}${this.draft.text.slice(edit.to)}`,
-			cursor: edit.cursor,
-		};
+		const draft = this.annotating ? applyEdit(this.draft, edit) : undefined;
+		if (!draft) return;
+		this.draft = draft;
 		this.touch();
 	}
 
@@ -1137,7 +1217,7 @@ export class PlanReviewModel {
 		return row === anchor.row;
 	}
 
-	/** Notes `e` edits: the Contents section's, or those on the body's top row. */
+	/** Notes `e` edits: the Contents section's, or those on the body's annotation row. */
 	#noteCandidates(): NoteRef[] {
 		if (this.focus === "toc") {
 			const sectionIndex = this.toc[this.tocCursor];
@@ -1147,7 +1227,7 @@ export class PlanReviewModel {
 		}
 		if (this.focus !== "body") return [];
 		const frame = this.reference();
-		const anchor = this.#topAnchor();
+		const anchor = this.#cursorAnchor();
 		const section = anchor ? this.sections[anchor.sectionIndex] : undefined;
 		if (!anchor || !section) return [];
 		const refs: NoteRef[] = [];
@@ -1168,10 +1248,7 @@ export class PlanReviewModel {
 	#chooserKey(id: string, text: string | undefined): void {
 		const chooser = this.chooser!;
 		if (id === this.cancelKey) this.chooser = undefined;
-		else if (this.#isUp(id, text))
-			chooser.selected = (chooser.selected - 1 + chooser.entries.length) % chooser.entries.length;
-		else if (this.#isDown(id, text)) chooser.selected = (chooser.selected + 1) % chooser.entries.length;
-		else if (id === "enter") {
+		else if (!stepChooser(chooser, id, text) && id === "enter") {
 			const ref = chooser.entries[chooser.selected];
 			this.chooser = undefined;
 			if (ref) this.#openNote(ref);
@@ -1267,7 +1344,7 @@ export class PlanReviewModel {
 			if (Number.isInteger(i) && i >= 0) this.#moveSlider(i - this.sliderIndex);
 		} else if (act === "approve") {
 			const choice = this.choices.find(candidate => candidate.disabled === undefined);
-			if (choice) this.#commit(choice.id, choice.label);
+			if (choice) this.#approve(choice);
 		} else if (act === "refine") {
 			if (this.hasFeedback && this.refine) this.#commit(this.refine.id, this.refine.label);
 		} else if (act === "save") this.callbacks.onSave?.(this.content());
